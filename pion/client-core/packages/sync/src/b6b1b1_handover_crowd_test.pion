@@ -1,0 +1,1143 @@
+// Wave B6b-1b1 — Files 4 & 5: `lock-handover-crowd.test.ts` ([1]-[5]) and `lock-handover-crowd-reads.test.ts` ([1]-[2]).
+// Large-workspace handover (`HAND_OVER_LOGS_BEFORE = 256`, `LOGS_ANY_FROM_BUILD = 9275`, `heads` station capability,
+// `upgrade.lines`) and incremental differential moved reads (`GET /lock/heads` + `POST /lock/given`, zero redundant
+// `body_hashes_computed` on unchanged reads, and SSE `stillfail-resumed: 1` reread after short `/lock/given`).
+
+import "base_codec"
+import "crypto"
+import "effect"
+import "form"
+import "lock"
+import "mesh"
+import "pair"
+import "protocol"
+import "sql"
+import "store"
+import "vault_core"
+import "views"
+
+fn b6b1_signer(seed : Bytes) -> (Bytes) -> Option[Bytes] {
+  fn(b : Bytes) -> Option[Bytes] {
+    let (_, sig) = mesh::ed25519_sign(seed, b)
+    Some(sig)
+  }
+}
+
+fn b6b1_pake_client_prove(
+  rt : effect::Runtime,
+  lang : String,
+  client_duplex : PairDuplex,
+  peer_id : String,
+  approver_id : String,
+  wss : Array[String],
+  code : String,
+  later : Option[base_codec::Json] = None,
+) -> Result[base_codec::Json, protocol::CoreError] {
+  let line = PairLine::new(client_duplex)
+  client_duplex.listen(fn(m : Option[base_codec::Json]) -> Unit { line.came(m) })
+  let p = pair::pake_start(code, pair::pair_session(peer_id, approver_id, wss), pt_random(991))
+  let share = p.share()
+  line.send(base_codec::json_obj([("t", base_codec::json_str("pake")), ("y", base_codec::json_str(base_codec::hex_encode(share)))]))
+  let pump_msg = fn() -> Option[base_codec::Json] {
+    let mut steps = 0
+    while line.inbox.length() == 0 && !line.gone && steps < 30 {
+      let _ = rt.run_ready()
+      if line.inbox.length() == 0 && !line.gone {
+        rt.advance(LOCK_OTHERS_MS + 100)
+      }
+      steps += 1
+    }
+    let _ = rt.run_ready()
+    if line.inbox.length() > 0 {
+      let first = line.inbox[0]
+      let rest : Array[Option[base_codec::Json]] = []
+      for i in 1..<line.inbox.length() {
+        rest.push(line.inbox[i])
+      }
+      line.inbox.clear()
+      for x in rest {
+        line.inbox.push(x)
+      }
+      first
+    } else {
+      None
+    }
+  }
+  let reply = match pump_msg() {
+    Some(j) => if pair_jstr(j, "t") == Some("pake") {
+      j
+    } else {
+      p.forget()
+      return Err(pair_ended(Some(j)))
+    }
+    None => {
+      p.forget()
+      return Err(pair_ended(None))
+    }
+  }
+  let keys = pair::pake_keys(p, pair_unhex(pair_jstr(reply, "y")), pair::Side::New)
+  p.forget()
+  let ks = match keys {
+    Some(k0) => if pair::same_mac(k0.theirs, pair_unhex(pair_jstr(reply, "mac"))) { k0 } else { return Err(pair_ended(None)) }
+    None => return Err(pair_ended(None))
+  }
+  let confirm : Array[(String, base_codec::Json)] = [
+    ("t", base_codec::json_str("confirm")),
+    ("mac", base_codec::json_str(base_codec::hex_encode(ks.mine))),
+    ("waitAsk", base_codec::json_bool(true)),
+  ]
+  match later {
+    Some(l) => confirm.push(("later", l))
+    None => ()
+  }
+  line.send(base_codec::json_obj(confirm))
+  let mut final_msg = pump_msg()
+  let mut beats = 0
+  while beats < 20 {
+    match final_msg {
+      Some(j) => if pair_jstr(j, "t") == Some("asking") {
+        final_msg = pump_msg()
+        beats += 1
+      } else {
+        break
+      }
+      None => break
+    }
+  }
+  match final_msg {
+    Some(j) => if pair_jstr(j, "t") == Some("approved") {
+      if mv_arr(base_codec::json_get(j, "workspaces")).length() > 0 {
+        Ok(j)
+      } else {
+        Err(pair_unsigned(lang, j))
+      }
+    } else {
+      Err(pair_ended(Some(j)))
+    }
+    None => Err(pair_ended(None))
+  }
+}
+
+struct CrowdMember {
+  sub : String
+  seed : Bytes
+  app_id : String
+  app_sign : Bytes
+  app_sign_id : String
+  app_sign_kp : crypto::Ed25519KeyPair
+  log : Array[form::Json]
+  genesis : String
+}
+
+struct CrowdStation {
+  id : String
+  name : String
+  rt : effect::Runtime
+  verified : vault_core::VerifiedCache
+  mut chain : Array[form::Json]
+  logs : Map[String, Array[form::Json]]
+  bodies : Map[String, form::Json]
+  mut no_heads : Bool
+  mut no_carried : Bool
+  mut old : Bool
+  mut down : Bool
+  mut lock_down : Bool
+  mut silent_post : Bool
+  mut short_given : Bool
+  asked : Array[(String, String, String)]
+}
+
+fn CrowdStation::new(rt : effect::Runtime, id : String, name : String) -> CrowdStation {
+  CrowdStation::{
+    id,
+    name,
+    rt,
+    verified: vault_core::VerifiedCache::new(),
+    chain: [],
+    logs: Map::new(),
+    bodies: Map::new(),
+    no_heads: false,
+    no_carried: false,
+    old: false,
+    down: false,
+    lock_down: false,
+    silent_post: false,
+    short_given: false,
+    asked: [],
+  }
+}
+
+fn CrowdStation::take_lock(self : CrowdStation, entries : Array[form::Json]) -> Unit {
+  if self.chain.length() == 0 {
+    self.chain = entries.copy()
+    return
+  }
+  let c = vault_core::lock_crypto(cache=Some(self.verified))
+  let all = self.chain.copy()
+  for e in entries {
+    all.push(e)
+  }
+  match lock::lock_chain(all, lw_hash(self.chain[0]), lock::Votes::Roles, None, c) {
+    Ok(ch) => self.chain = ch.entries
+    Err(_) => ()
+  }
+}
+
+fn CrowdStation::bring_log(self : CrowdStation, entries : Array[form::Json]) -> Unit {
+  if entries.length() == 0 {
+    return
+  }
+  let g = lw_hash(entries[0])
+  match self.logs.get(g) {
+    Some(was) => if entries.length() >= was.length() { self.logs.set(g, entries.copy()) }
+    None => self.logs.set(g, entries.copy())
+  }
+}
+
+fn CrowdStation::moved_root(self : CrowdStation) -> Option[String] {
+  if self.chain.length() == 0 {
+    return None
+  }
+  match lock::fold(self.chain, None, vault_core::lock_crypto(cache=Some(self.verified))) {
+    Ok(st) => st.moved
+    Err(_) => None
+  }
+}
+
+fn CrowdStation::state4(self : CrowdStation, now_s : Double) -> lock::State4 {
+  let chains : Array[Array[form::Json]] = []
+  for g in self.logs.keys() {
+    match self.logs.get(g) {
+      Some(es) => chains.push(es)
+      None => ()
+    }
+  }
+  let bs : Array[form::Json] = []
+  for h in self.bodies.keys() {
+    match self.bodies.get(h) {
+      Some(b) => bs.push(b)
+      None => ()
+    }
+  }
+  lock::state4_moved(LW_WS, self.chain, chains, bs, now_s, vault_core::person_lock_crypto(cache=Some(self.verified)))
+}
+
+fn CrowdStation::serves_json(self : CrowdStation) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = [
+    base_codec::json_str("person"),
+    base_codec::json_str("devices"),
+    base_codec::json_str("told"),
+    base_codec::json_str("forks"),
+  ]
+  if !self.old {
+    out.push(base_codec::json_str("bodies"))
+    out.push(base_codec::json_str("logs"))
+    out.push(base_codec::json_str("builds"))
+    if !self.no_carried {
+      out.push(base_codec::json_str("carried"))
+      out.push(base_codec::json_str("bind"))
+      out.push(base_codec::json_str("rootout"))
+      if !self.no_heads {
+        out.push(base_codec::json_str("heads"))
+      }
+    }
+  }
+  out
+}
+
+fn CrowdStation::transport(self : CrowdStation) -> StationTransport {
+  StationTransport::{
+    request_k: fn(m : String, p : String, _h : Array[(String, String)], b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      let raw_body = if b.length() > 0 { bytes_to_str(b) } else { "null" }
+      self.asked.push((m, p, raw_body))
+      if self.down || (self.lock_down && m == "GET" && (p == "/lock" || p.starts_with("/lock?"))) {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 503, headers: [], body: "{\"error\":\"not reached\"}".to_bytes() }))
+        return
+      }
+      let path_only = match p.index_of("?") {
+        idx if idx >= 0 => p.slice(0, idx)
+        _ => p
+      }
+      if self.silent_post && m == "POST" && path_only != "/lock/given" {
+        return
+      }
+      if m == "GET" && path_only == "/lock" {
+        if self.chain.length() == 0 {
+          let ans = base_codec::json_obj([("head", base_codec::json_null()), ("serves", base_codec::json_arr(self.serves_json()))])
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+          return
+        }
+        let mut after = -1
+        if p.starts_with("/lock?after=") {
+          let num_s = p.slice(12, p.length())
+          let mut v = 0
+          let mut ok = num_s.length() > 0
+          for i in 0..<num_s.length() {
+            let ch = num_s.code_unit_at(i)
+            if ch >= 48 && ch <= 57 {
+              v = v * 10 + (ch - 48)
+            } else {
+              ok = false
+            }
+          }
+          if ok {
+            after = v
+          }
+        }
+        let head = self.chain[self.chain.length() - 1]
+        let tail : Array[form::Json] = []
+        for i in 0..<self.chain.length() {
+          if i > after {
+            tail.push(self.chain[i])
+          }
+        }
+        let ans = base_codec::json_obj([
+          ("head", base_codec::json_obj([
+            ("seq", base_codec::json_int(self.chain.length() - 1)),
+            ("hash", base_codec::json_str(lw_hash(head))),
+            ("genesis", base_codec::json_str(lw_hash(self.chain[0]))),
+          ])),
+          ("entries", lw_codec(tail)),
+          ("serves", base_codec::json_arr(self.serves_json())),
+        ])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+        return
+      }
+      if m == "POST" && path_only == "/lock" {
+        match base_codec::json_parse(raw_body) {
+          base_codec::JsonParseResult::Ok(j) => {
+            let es : Array[form::Json] = []
+            for x in mv_arr(base_codec::json_get(j, "entries")) {
+              es.push(codec_to_form(x))
+            }
+            if es.length() > 0 {
+              self.take_lock(es)
+            }
+            for l in mv_arr(base_codec::json_get(j, "logs")) {
+              let les : Array[form::Json] = []
+              for x in mv_arr(Some(l)) {
+                les.push(codec_to_form(x))
+              }
+              self.bring_log(les)
+            }
+            for x in mv_arr(base_codec::json_get(j, "bodies")) {
+              let bf = codec_to_form(x)
+              self.bodies.set(mv_body_hash(bf), bf)
+            }
+          }
+          base_codec::JsonParseResult::Err(_) => ()
+        }
+        let head = self.chain[self.chain.length() - 1]
+        let ans = base_codec::json_obj([
+          ("taken", base_codec::json_int(1)),
+          ("head", base_codec::json_obj([
+            ("seq", base_codec::json_int(self.chain.length() - 1)),
+            ("hash", base_codec::json_str(lw_hash(head))),
+            ("genesis", base_codec::json_str(lw_hash(self.chain[0]))),
+          ])),
+        ])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+        return
+      }
+      if m == "GET" && path_only == "/lock/heads" {
+        let bhs : Array[base_codec::Json] = []
+        for h in self.bodies.keys() {
+          bhs.push(base_codec::json_str(h))
+        }
+        let lhs : Array[base_codec::Json] = []
+        for g in self.logs.keys() {
+          match self.logs.get(g) {
+            Some(es) => if es.length() > 0 {
+              lhs.push(base_codec::json_arr([base_codec::json_str(g), base_codec::json_str(lw_hash(es[es.length() - 1]))]))
+            }
+            None => ()
+          }
+        }
+        let ans = base_codec::json_obj([
+          ("bodies", base_codec::json_arr(bhs)),
+          ("lacking", base_codec::json_arr([])),
+          ("logs", base_codec::json_arr(lhs)),
+        ])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+        return
+      }
+      if m == "POST" && path_only == "/lock/given" {
+        if self.short_given {
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"bodies\":[],\"chains\":[]}".to_bytes() }))
+          return
+        }
+        let want_logs : Array[String] = []
+        let want_bodies : Array[String] = []
+        match base_codec::json_parse(raw_body) {
+          base_codec::JsonParseResult::Ok(j) => {
+            for s in mv_strings(base_codec::json_get(j, "logs")) {
+              want_logs.push(s)
+            }
+            for s in mv_strings(base_codec::json_get(j, "bodies")) {
+              want_bodies.push(s)
+            }
+          }
+          base_codec::JsonParseResult::Err(_) => ()
+        }
+        let out_b : Array[base_codec::Json] = []
+        for h in want_bodies {
+          match self.bodies.get(h) {
+            Some(bf) => out_b.push(form_to_codec(bf))
+            None => ()
+          }
+        }
+        let out_c : Array[base_codec::Json] = []
+        for g in want_logs {
+          match self.logs.get(g) {
+            Some(es) => out_c.push(mv_log_json(g, es))
+            None => ()
+          }
+        }
+        let ans = base_codec::json_obj([("bodies", base_codec::json_arr(out_b)), ("chains", base_codec::json_arr(out_c))])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+        return
+      }
+      if m == "GET" && path_only == "/lock/logs" {
+        let out_c : Array[base_codec::Json] = []
+        for g in self.logs.keys() {
+          match self.logs.get(g) {
+            Some(es) => out_c.push(mv_log_json(g, es))
+            None => ()
+          }
+        }
+        let ans = base_codec::json_obj([("chains", base_codec::json_arr(out_c))])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+        return
+      }
+      if m == "GET" && path_only == "/lock/bodies" {
+        let out_b : Array[base_codec::Json] = []
+        for h in self.bodies.keys() {
+          match self.bodies.get(h) {
+            Some(bf) => out_b.push(form_to_codec(bf))
+            None => ()
+          }
+        }
+        let ans = base_codec::json_obj([("bodies", base_codec::json_arr(out_b)), ("lacking", base_codec::json_arr([]))])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+        return
+      }
+      if m == "GET" && path_only == "/lock/person" {
+        let out_c : Array[base_codec::Json] = []
+        for g in self.logs.keys() {
+          match self.logs.get(g) {
+            Some(es) => if es.length() > 0 && mv_ftext(form::json_field(Some(es[0]), "body"), "sub") == Some("u-alice") {
+              out_c.push(mv_log_json(g, es))
+            }
+            None => ()
+          }
+        }
+        let ans = base_codec::json_obj([("chains", base_codec::json_arr(out_c))])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: base_codec::json_stringify(ans).to_bytes() }))
+        return
+      }
+      if m == "POST" && path_only == "/lock/person" {
+        match base_codec::json_parse(raw_body) {
+          base_codec::JsonParseResult::Ok(j) => {
+            let es : Array[form::Json] = []
+            for x in mv_arr(base_codec::json_get(j, "chain")) {
+              es.push(codec_to_form(x))
+            }
+            if es.length() > 0 {
+              self.bring_log(es)
+            }
+            for x in mv_arr(base_codec::json_get(j, "bodies")) {
+              let bf = codec_to_form(x)
+              self.bodies.set(mv_body_hash(bf), bf)
+            }
+          }
+          base_codec::JsonParseResult::Err(_) => ()
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{}".to_bytes() }))
+        return
+      }
+      if m == "GET" && path_only == "/lock/devices" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"devices\":[]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{}".to_bytes() }))
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+struct CrowdCloud {
+  mut chain : Array[form::Json]
+  mut person_chain : Array[form::Json]
+  mut cas_posts : Int
+  mut fail_personal : Bool
+}
+
+fn CrowdCloud::wire(self : CrowdCloud, core : ClientCore) -> Unit {
+  let verified = vault_core::VerifiedCache::new()
+  let vc = vault_core::lock_crypto(cache=Some(verified))
+  core.set_cloud_lock_exec(fn(_sub : String, m : String, p : String, b : Option[base_codec::Json], _may : () -> Bool, k : (Result[CloudReply, protocol::CoreError]) -> Unit) -> Unit {
+    let raw = match b {
+      Some(j) => base_codec::json_stringify(j)
+      None => ""
+    }
+    if m == "POST" && p == "/v1/workspaces/" + LW_WS + "/lock" {
+      if raw.contains("\"cas\":true") {
+        self.cas_posts += 1
+      }
+      let posted = lw_posted_entries(raw)
+      if self.chain.length() == 0 {
+        if posted.length() > 0 {
+          match lock::fold(posted, None, vc) {
+            Ok(_) => self.chain = posted
+            Err(_) => {
+              k(Ok(CloudReply::{ status: 409, body: lw_conflict("lock_conflict", self.chain) }))
+              return
+            }
+          }
+        }
+      } else if posted.length() > 0 {
+        let mut ok_ext = true
+        let merged = self.chain.copy()
+        for e in posted {
+          let s = lock_entry_seq(e)
+          if s == merged.length() {
+            merged.push(e)
+          } else if s >= 0 && s < merged.length() && lw_hash(merged[s]) == lw_hash(e) {
+            ()
+          } else {
+            ok_ext = false
+          }
+        }
+        if ok_ext && (match lock::fold(merged, None, vc) { Ok(_) => true; Err(_) => false }) {
+          self.chain = merged
+        } else {
+          k(Ok(CloudReply::{ status: 409, body: lw_conflict("lock_conflict", self.chain) }))
+          return
+        }
+      }
+      k(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+      return
+    }
+    if m == "GET" && p.starts_with("/v1/workspaces/" + LW_WS + "/lock") {
+      if self.chain.length() == 0 {
+        k(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([("head", base_codec::json_null()), ("entries", base_codec::json_arr([]))]) }))
+        return
+      }
+      let head = self.chain[self.chain.length() - 1]
+      let ans = base_codec::json_obj([
+        ("head", base_codec::json_obj([
+          ("seq", base_codec::json_int(self.chain.length() - 1)),
+          ("hash", base_codec::json_str(lw_hash(head))),
+          ("genesis", base_codec::json_str(lw_hash(self.chain[0]))),
+        ])),
+        ("entries", lw_codec(self.chain)),
+      ])
+      k(Ok(CloudReply::{ status: 200, body: ans }))
+      return
+    }
+    if m == "POST" && p == PERSONAL_LOCK_PATH {
+      let posted = lw_posted_entries(raw)
+      if self.person_chain.length() == 0 {
+        self.person_chain = posted
+      } else if posted.length() > 0 {
+        let mut ok_ext = true
+        let merged = self.person_chain.copy()
+        for e in posted {
+          let s = lock_entry_seq(e)
+          if s == merged.length() {
+            merged.push(e)
+          } else if s >= 0 && s < merged.length() && lw_hash(merged[s]) == lw_hash(e) {
+            ()
+          } else {
+            ok_ext = false
+          }
+        }
+        if ok_ext {
+          self.person_chain = merged
+        } else {
+          k(Ok(CloudReply::{ status: 409, body: lw_conflict("lock_conflict", self.person_chain) }))
+          return
+        }
+      }
+      k(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+      return
+    }
+    if m == "GET" && p.starts_with(PERSONAL_LOCK_PATH) {
+      if self.fail_personal {
+        k(Err(protocol::CoreError::{ code: "cloud_unavailable", message: "unavailable" }))
+        return
+      }
+      k(Ok(CloudReply::{ status: 200, body: lw_chain_json(self.person_chain) }))
+      return
+    }
+    k(Ok(CloudReply::{ status: 200, body: base_codec::json_obj([]) }))
+  })
+  core.set_cloud_op_executor(fn(_sub : String, _m : String, _p : String, _b : Option[base_codec::Json], _after : Bool, _may : () -> Bool, k : (Result[base_codec::Json, protocol::CoreError]) -> Unit) -> Unit {
+    k(Ok(base_codec::json_obj([])))
+  })
+}
+
+struct CrowdWorld {
+  rt : effect::Runtime
+  core : ClientCore
+  host : PlHost
+  cloud : CrowdCloud
+  a : CrowdStation
+  b : CrowdStation
+  c : Option[CrowdStation]
+  g_me : String
+  a_sign : Bytes
+  bob : CrowdMember
+  xena : CrowdMember
+  crowd : Array[CrowdMember]
+  chain : Array[form::Json]
+}
+
+fn hc_entry_kp(kp : crypto::Ed25519KeyPair, key_id : String, ws : String, seq : Int, prev : Option[String], at : Double, kind : String, body : form::Json) -> form::Json {
+  let unsigned = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("ws", form::Json::Str(ws)),
+    ("seq", form::Json::Num(seq.to_double())),
+    ("prev", match prev { Some(p) => form::Json::Str(p); None => form::Json::Null }),
+    ("at", form::Json::Num(at)),
+    ("kind", form::Json::Str(kind)),
+    ("body", body),
+  ])
+  let h = lw_hash(unsigned)
+  let msg = match lock_signed_bytes(h) {
+    Some(m) => m
+    None => panic("hc_entry_kp invalid entry hash")
+  }
+  let sig_obj = form::Json::Obj([
+    ("key", form::Json::Str(key_id)),
+    ("alg", form::Json::Str("Ed25519")),
+    ("sig", form::Json::Str(base_codec::hex_encode(kp.sign(msg)))),
+  ])
+  match unsigned {
+    form::Json::Obj(fields) => {
+      let out = fields.copy()
+      out.push(("sig", sig_obj))
+      form::Json::Obj(out)
+    }
+    _ => panic("hc_entry_kp unsigned")
+  }
+}
+
+fn hc_kp(seed : Bytes) -> (crypto::Ed25519KeyPair, String) {
+  let kp = match crypto::Ed25519KeyPair::from_seed(seed) {
+    Ok(k) => k
+    Err(_) => panic("hc_kp from_seed")
+  }
+  (kp, "ed25519:" + base_codec::hex_encode(kp.public_key()))
+}
+
+fn hc_member(sub : String, role_idx : Int, with_phone : Bool) -> CrowdMember {
+  let pseed = b6b1_crowd_seed(11000 + role_idx)
+  let app_base = b6b1_crowd_seed(12000 + role_idx)
+  let app_sign = b6b1_crowd_seed(13000 + role_idx)
+  let (pkp, pkey_id) = hc_kp(pseed)
+  let (app_sign_kp, app_sign_id) = hc_kp(app_sign)
+  let app_id = lw_pub_hex(app_base)
+  let g = hc_entry_kp(pkp, pkey_id, "person:" + sub, 0, None, 1000.0, "genesis", form::Json::Obj([
+    ("sub", lw_s(sub)),
+    ("device", form::Json::Obj([
+      ("key", lw_s(pkey_id)),
+      ("id", lw_s(app_id)),
+      ("label", lw_s(sub + "'s app")),
+      ("sign_key", lw_s(app_sign_id)),
+    ])),
+  ]))
+  let log : Array[form::Json] = [g]
+  if with_phone {
+    let ph_key = b6b1_crowd_seed(14000 + role_idx)
+    let ph_base = b6b1_crowd_seed(15000 + role_idx)
+    let ph_sign = b6b1_crowd_seed(16000 + role_idx)
+    log.push(hc_entry_kp(pkp, pkey_id, "person:" + sub, 1, Some(lw_hash(g)), 1001.0, "device", form::Json::Obj([
+      ("key", lw_s(ed25519_key_id(ph_key))),
+      ("id", lw_s(lw_pub_hex(ph_base))),
+      ("label", lw_s(sub + "'s phone")),
+      ("sign_key", lw_s(ed25519_key_id(ph_sign))),
+    ])))
+  }
+  CrowdMember::{ sub, seed: pseed, app_id, app_sign, app_sign_id, app_sign_kp, log, genesis: lw_hash(g) }
+}
+
+fn hc_add_phone(m : CrowdMember, salt_idx : Int) -> Unit {
+  let ph_key = b6b1_crowd_seed(17000 + salt_idx)
+  let ph_base = b6b1_crowd_seed(18000 + salt_idx)
+  let ph_sign = b6b1_crowd_seed(19000 + salt_idx)
+  let prev = lw_hash(m.log[m.log.length() - 1])
+  m.log.push(lw_entry(m.seed, "person:" + m.sub, m.log.length(), Some(prev), 1010.0, "device", form::Json::Obj([
+    ("key", lw_s(ed25519_key_id(ph_key))),
+    ("id", lw_s(lw_pub_hex(ph_base))),
+    ("label", lw_s(m.sub + "'s extra phone")),
+    ("sign_key", lw_s(ed25519_key_id(ph_sign))),
+  ])))
+}
+
+fn hc_setup(
+  name : String,
+  crowd_n : Int,
+  crowd_phones : Bool = false,
+  early : Bool = false,
+  bob_owner : Bool = false,
+  no_heads_b : Bool = false,
+  third : Bool = false,
+  build : String = "0.1.9300",
+) -> CrowdWorld {
+  let rt = effect::Runtime::new()
+  let k = lw_keys()
+  let pseed = lw_seed(401)
+  let my_g = lw_entry(pseed, "person:u-alice", 0, None, 1000.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("key", lw_s(ed25519_key_id(pseed))),
+      ("id", lw_s(lw_pub_hex(k.a1_base))),
+      ("label", lw_s("s1's app")),
+      ("sign_key", lw_s(ed25519_key_id(k.a1_sign))),
+    ])),
+  ]))
+  let g_me = lw_hash(my_g)
+  let bob = hc_member("r2", 1, false)
+  let xena = hc_member("r3", 2, false)
+  let crowd : Array[CrowdMember] = []
+  for i in 0..<crowd_n {
+    crowd.push(hc_member("m" + i.to_string(), 10 + i, crowd_phones))
+  }
+  let st_a = CrowdStation::new(rt, mv_st(), "studio 1")
+  let st_b = CrowdStation::new(rt, mv_st2(), "studio 2")
+  st_b.no_heads = no_heads_b
+  let st_c_id = lw_pub_hex(lw_seed(903))
+  let st_c_opt = if third { Some(CrowdStation::new(rt, st_c_id, "studio 3")) } else { None }
+
+  let members_j : Array[form::Json] = [
+    form::Json::Obj([("sub", lw_s("u-alice")), ("email", lw_s("alice@example.com")), ("role", lw_s("owner"))]),
+    form::Json::Obj([("sub", lw_s("r2")), ("email", lw_s("bob@example.com")), ("role", lw_s(if bob_owner { "owner" } else { "admin" }))]),
+    form::Json::Obj([("sub", lw_s("r3")), ("email", lw_s("xena@example.com")), ("role", lw_s("member"))]),
+  ]
+  let (a1_sign_kp, a1_sign_id) = hc_kp(k.a1_sign)
+  let devices_j : Array[form::Json] = [
+    form::Json::Obj([("id", lw_s(lw_pub_hex(k.a1_base))), ("sub", lw_s("u-alice")), ("kind", lw_s("app")), ("label", lw_s("s1's app")), ("sign_key", lw_s(a1_sign_id))]),
+    form::Json::Obj([("id", lw_s(bob.app_id)), ("sub", lw_s("r2")), ("kind", lw_s("app")), ("label", lw_s("r2's app")), ("sign_key", lw_s(bob.app_sign_id))]),
+    form::Json::Obj([("id", lw_s(xena.app_id)), ("sub", lw_s("r3")), ("kind", lw_s("app")), ("label", lw_s("r3's app")), ("sign_key", lw_s(xena.app_sign_id))]),
+  ]
+  for m in crowd {
+    members_j.push(form::Json::Obj([("sub", lw_s(m.sub)), ("email", lw_s(m.sub + "@example.com")), ("role", lw_s("member"))]))
+    devices_j.push(form::Json::Obj([("id", lw_s(m.app_id)), ("sub", lw_s(m.sub)), ("kind", lw_s("app")), ("label", lw_s(m.sub + "'s app")), ("sign_key", lw_s(m.app_sign_id))]))
+  }
+  let stations_j : Array[form::Json] = [
+    form::Json::Obj([("key", lw_s(st_a.id)), ("name", lw_s("studio 1"))]),
+    form::Json::Obj([("key", lw_s(st_b.id)), ("name", lw_s("studio 2"))]),
+  ]
+  match st_c_opt {
+    Some(sc) => stations_j.push(form::Json::Obj([("key", lw_s(sc.id)), ("name", lw_s("studio 3"))]))
+    None => ()
+  }
+  let g0 = hc_entry_kp(a1_sign_kp, a1_sign_id, LW_WS, 0, None, 1000.0, "genesis", form::Json::Obj([
+    ("owner", lw_s("u-alice")),
+    ("origins", form::Json::Arr([lw_s("https://stillfail.test")])),
+    ("rp_id", lw_s("stillfail.test")),
+    ("cloud_keys", form::Json::Obj([])),
+    ("members", form::Json::Arr(members_j)),
+    ("devices", form::Json::Arr(devices_j)),
+    ("passkeys", form::Json::Arr([])),
+    ("stations", form::Json::Arr(stations_j)),
+    ("gateways", form::Json::Arr([])),
+  ]))
+  let chain : Array[form::Json] = [g0]
+  let append_bind = fn(kp : crypto::Ed25519KeyPair, key_id : String, sub : String, pg : String) -> Unit {
+    let last = chain[chain.length() - 1]
+    chain.push(hc_entry_kp(kp, key_id, LW_WS, chain.length(), Some(lw_hash(last)), 1001.0, "person", form::Json::Obj([
+      ("sub", lw_s(sub)),
+      ("person", lw_s(pg)),
+    ])))
+  }
+  append_bind(a1_sign_kp, a1_sign_id, "u-alice", g_me)
+  append_bind(bob.app_sign_kp, bob.app_sign_id, "r2", bob.genesis)
+  append_bind(xena.app_sign_kp, xena.app_sign_id, "r3", xena.genesis)
+  for m in crowd {
+    append_bind(m.app_sign_kp, m.app_sign_id, m.sub, m.genesis)
+  }
+
+  let all_sts : Array[CrowdStation] = [st_a, st_b]
+  match st_c_opt {
+    Some(sc) => all_sts.push(sc)
+    None => ()
+  }
+  for s in all_sts {
+    s.take_lock(chain)
+    s.bring_log([my_g])
+    s.bring_log(bob.log)
+    s.bring_log(xena.log)
+    for m in crowd {
+      s.bring_log(m.log)
+    }
+  }
+
+  let db = mv_db(rt, name)
+  let core = ClientCore::new(LW_WS, LW_WS + "/" + st_a.id, rt, db, st_a.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner")
+  core.membership.set_role(LW_WS, "owner")
+  core.auth_store.register_account(views::StoredAccount::{
+    sub: "u-alice",
+    email: "alice@example.com",
+    name: "Alice",
+    picture: "",
+    access: "tok-alice",
+    refresh: "ref-alice",
+    access_expires: 0L,
+  })
+  core.attach_station_transport(LW_WS + "/" + st_a.id, st_a.transport(), workspace=LW_WS)
+  core.attach_station_transport(LW_WS + "/" + st_b.id, st_b.transport(), workspace=LW_WS)
+  match st_c_opt {
+    Some(sc) => core.attach_station_transport(LW_WS + "/" + sc.id, sc.transport(), workspace=LW_WS)
+    None => ()
+  }
+  let _ = core.set_device_identity(lw_pub_hex(k.a1_base), Some(ed25519_key_id(k.a1_sign)))
+  core.set_lock_signer(Some(b6b1_signer(k.a1_sign)))
+  core.device_build = build
+  let host = PlHost::new(pseed)
+  host.id = Some(ed25519_key_id(pseed))
+  core.set_personal_host(host.host())
+  core.set_on_person_lock_pinned(fn(_s : String, _es : Array[base_codec::Json], done : (Bool) -> Unit) -> Unit { done(true) })
+  ho_must(core.load_person_lock_json(lw_codec([my_g]), "u-alice"), "alice log pinned")
+
+  let ws_sts : Array[String] = [
+    "{\"id\":\"" + st_a.id + "\",\"name\":\"studio 1\",\"online\":true}",
+    "{\"id\":\"" + st_b.id + "\",\"name\":\"studio 2\",\"online\":true}",
+  ]
+  match st_c_opt {
+    Some(sc) => ws_sts.push("{\"id\":\"" + sc.id + "\",\"name\":\"studio 3\",\"online\":true}")
+    None => ()
+  }
+  let ws_doc = "{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"role\":\"owner\",\"stations\":[" + ws_sts.join(",") + "],\"members\":[]}"
+  let _ = core.db.run(sql_workspace_put(), params=[base_codec::json_str(LW_WS), base_codec::json_str(ws_doc), base_codec::json_int64(1000L)])
+  let me_doc = "{\"user\":{\"sub\":\"u-alice\",\"email\":\"alice@example.com\"},\"workspaces\":[{\"id\":\"" + LW_WS + "\",\"name\":\"W\",\"role\":\"owner\"}]}"
+  let _ = core.db.run(sql_account_doc_put(), params=[base_codec::json_str("me"), base_codec::json_str(me_doc), base_codec::json_int64(1000L)])
+
+  let cloud = CrowdCloud::{ chain: chain.copy(), person_chain: [my_g], cas_posts: 0, fail_personal: false }
+  cloud.wire(core)
+  core.personal_loaded_k(core.personal_fence(), fn() -> Unit { () })
+  let _ = rt.run_ready()
+  if !early {
+    ho_advance(rt, HO_LEGACY_FROM + 30.0 * 86400.0)
+  }
+  hc_read(rt, core)
+  CrowdWorld::{ rt, core, host, cloud, a: st_a, b: st_b, c: st_c_opt, g_me, a_sign: k.a1_sign, bob, xena, crowd, chain }
+}
+
+fn hc_read(rt : effect::Runtime, core : ClientCore) -> Unit {
+  let done = [false]
+  core.read_lock_k(LW_WS, fn(_ : LockReadOut) -> Unit { done[0] = true })
+  let mut iter_n = 0
+  while !done[0] && iter_n < 20 {
+    let _ = rt.run_ready()
+    if !done[0] {
+      rt.advance(LOCK_OTHERS_MS + 50)
+    }
+    iter_n += 1
+  }
+  let _ = rt.run_ready()
+  pt_settle(rt)
+}
+
+fn hc_moved_by_stations(w : CrowdWorld) -> Unit {
+  let last = w.chain[w.chain.length() - 1]
+  let mv = lw_entry(w.a_sign, LW_WS, w.chain.length(), Some(lw_hash(last)), w.core.pair_now_secs(), "moved", form::Json::Obj([("root", lw_s(w.g_me))]))
+  w.chain.push(mv)
+  w.cloud.chain.push(mv)
+  w.a.take_lock(w.chain)
+  w.b.take_lock(w.chain)
+  match w.c {
+    Some(sc) => sc.take_lock(w.chain)
+    None => ()
+  }
+  hc_read(w.rt, w.core)
+}
+
+fn hc_d4_s4(s4 : lock::State4) -> RmD4 {
+  if s4.on == "on" {
+    rm_d4_of_lock_state("on", s4.lock)
+  } else {
+    RmD4::Str(s4.on)
+  }
+}
+
+fn hc_d4_core(core : ClientCore) -> RmD4 {
+  match core.held_effective_lock(LW_WS) {
+    Some(ef) => rm_d4_of_effective(ef)
+    None => panic("no effective lock")
+  }
+}
+
+fn hc_d4_chain(es : Array[form::Json], _root : String, now_s : Double, c : lock::Crypto = native_lock_crypto()) -> RmD4 {
+  match lock::fold(es, Some(now_s), c) {
+    Ok(st) => rm_d4_of_lock_state("on", st)
+    Err(e) => panic("fold chain failed: " + lock::error_msg(e))
+  }
+}
+
+fn hc_devices_apart(core : ClientCore, st : CrowdStation, now_s : Double) -> (Int, Int) {
+  let here = match core.held_effective_lock(LW_WS) {
+    Some(ef) => ef.state.devices
+    None => panic("no effective lock")
+  }
+  let there = st.state4(now_s).lock.devices
+  let mut missing = 0
+  let mut extra = 0
+  for id in there.keys() {
+    if !here.contains(id) {
+      missing += 1
+    }
+  }
+  for id in here.keys() {
+    if !there.contains(id) {
+      extra += 1
+    }
+  }
+  (missing, extra)
+}
+
+fn hc_sorted(xs : Array[String]) -> Array[String] {
+  let cp = xs.copy()
+  rm_sort_strings(cp)
+  cp
+}
+
+fn hc_lock_reads_of(a : CrowdStation, from_a : Int, b : CrowdStation, from_b : Int) -> Array[String] {
+  let out : Array[String] = []
+  let collect = fn(tag : String, st : CrowdStation, from : Int) -> Unit {
+    for i in from..<st.asked.length() {
+      let (m, p, body) = st.asked[i]
+      if (p == "/lock/logs" || p == "/lock/bodies" || p == "/lock/heads" || p == "/lock/given") && !(m == "POST" && p == "/lock/bodies") {
+        out.push(tag + " " + m + " " + p + (if m == "POST" { " " + body } else { "" }))
+      }
+    }
+  }
+  collect("A", a, from_a)
+  collect("B", b, from_b)
+  hc_sorted(out)
+}
+
+// ── File 4: `lock-handover-crowd.test.ts` ([1]-[5]) ─────────────────────────
+
+test "b6b1b1 lock-handover-crowd [1]: 300-member moved workspace with phones on logs alone matches station D4 and keeps 299 logs" {
+  let w = hc_setup("hc-300-phones", 297, crowd_phones=true, early=true)
+  let folded = match lock::fold(w.chain, None, w.core.verified_lock_crypto()) {
+    Ok(s) => s
+    Err(e) => panic(lock::error_msg(e))
+  }
+  ho_must(hand_over_large(folded), "more than LOGS_BEFORE=256 logs bound")
+  hc_moved_by_stations(w)
+  let now_s = w.core.pair_now_secs()
+  ho_must(hc_devices_apart(w.core, w.a, now_s) == (0, 0), "every device of A's state here, and no other")
+  ho_must(hc_devices_apart(w.core, w.b, now_s) == (0, 0), "every device of B's state here, and no other")
+  let diff = rm_d4_diff(hc_d4_s4(w.a.state4(now_s)), hc_d4_core(w.core))
+  ho_must(diff.length() == 0, "D4 matches A: " + diff.join("; "))
+  let kept_logs = match w.core.moved_logs_held(LW_WS) {
+    Ok(l) => l.length()
+    Err(e) => panic(e)
+  }
+  ho_must(kept_logs == 299, "every member's log but own person's kept: " + kept_logs.to_string())
+}
+
+test "b6b1b1 lock-handover-crowd [2]: 300 logs held back below LOGS_ANY_FROM_BUILD (9274), auto-moved at 9275" {
+  let under = hc_setup("hc-300-under", 297, build="0.1.9274")
+  ho_must(ho_state(under.core) == "{\"held\":[\"own build\"]}", "held under LOGS_ANY_FROM_BUILD: " + ho_state(under.core))
+  ho_must(under.a.moved_root().is_none() && under.b.moved_root().is_none(), "nothing moved under 9275")
+
+  let able = hc_setup("hc-300-able", 297, build="0.1.9275")
+  let before = hc_d4_chain(able.chain, able.g_me, able.core.pair_now_secs(), c=able.core.verified_lock_crypto())
+  hc_read(able.rt, able.core)
+  hc_read(able.rt, able.core)
+  ho_must(able.a.moved_root() == Some(able.g_me) && able.b.moved_root() == Some(able.g_me), "moved at A and B automatically")
+  ho_must(able.host.asked.length() == 0 && able.core.personal_pinned().length() == 1, "silent: nobody asked, nothing on own log")
+  let diff = rm_d4_diff(before, hc_d4_core(able.core))
+  ho_must(diff.length() == 0, "D4 matches pre-move chain: " + diff.join("; "))
+}
+
+test "b6b1b1 lock-handover-crowd [3]: 300 logs waits for station missing heads, surfaces upgrade.lines, then moves once heads advertised" {
+  let w = hc_setup("hc-300-noheads", 297, no_heads_b=true, build="0.1.9275")
+  ho_must(ho_state(w.core) == "{\"stations\":[\"" + w.b.id + "\"]}", "waits for B: " + ho_state(w.core))
+  let topic_str = match lw_call(w.core, 1, "lock.state", "{\"workspace\":\"" + LW_WS + "\"}") {
+    Some(s) => s
+    None => panic("no lock.state")
+  }
+  ho_must(topic_str.contains("\"upgrade\"") && topic_str.contains("等待 station studio 2：请将它更新到最新版本并保持在线"), "upgrade.lines names studio 2: " + topic_str)
+  hc_read(w.rt, w.core)
+  ho_must(w.a.moved_root().is_none() && w.b.moved_root().is_none(), "nothing moved while B lacks heads")
+  let _ = lw_call(w.core, 2, "lock.handOver", "{\"workspace\":\"" + LW_WS + "\"}")
+  let _ = w.rt.run_ready()
+  w.rt.advance(LOCK_ASKED_MS * 2)
+  let _ = w.rt.run_ready()
+  ho_must(lw_err(lw_frame(lw_frames(w.core), 2)) == "lock_stations_not_ready", "lock.handOver refuses lock_stations_not_ready")
+
+  w.b.no_heads = false
+  hc_read(w.rt, w.core)
+  hc_read(w.rt, w.core)
+  ho_must(w.a.moved_root() == Some(w.g_me) && w.b.moved_root() == Some(w.g_me), "moved once B says heads")
+  ho_must(w.host.asked.length() == 0, "nobody asked")
+}
+
+test "b6b1b1 lock-handover-crowd [4]: 20 members with station missing heads hands over at once without waiting" {
+  let w = hc_setup("hc-20-noheads", 17, no_heads_b=true)
+  hc_read(w.rt, w.core)
+  hc_read(w.rt, w.core)
+  ho_must(ho_state(w.core) == "-", "already moved, nothing held back: " + ho_state(w.core))
+  ho_must(w.a.moved_root() == Some(w.g_me) && w.b.moved_root() == Some(w.g_me), "moved at A and B")
+  ho_must(w.host.asked.length() == 0, "nobody asked")
+}
+
+test "b6b1b1 lock-handover-crowd [5]: 100 members and 3 stations handed over automatically with full D4 parity" {
+  let w = hc_setup("hc-100-3st", 97, third=true)
+  let before = hc_d4_chain(w.chain, w.g_me, w.core.pair_now_secs(), c=w.core.verified_lock_crypto())
+  hc_read(w.rt, w.core)
+  hc_read(w.rt, w.core)
+  let sc = match w.c { Some(x) => x; None => panic("missing C") }
+  ho_must(w.a.moved_root() == Some(w.g_me) && w.b.moved_root() == Some(w.g_me) && sc.moved_root() == Some(w.g_me), "moved at A, B, and C")
+  ho_must(w.host.asked.length() == 0 && w.core.personal_pinned().length() == 1, "silent handover")
+  let now_s = w.core.pair_now_secs()
+  ho_must(rm_d4_diff(before, hc_d4_core(w.core)).length() == 0, "core D4 matches")
+  ho_must(rm_d4_diff(before, hc_d4_s4(w.a.state4(now_s))).length() == 0, "A D4 matches")
+  ho_must(rm_d4_diff(before, hc_d4_s4(w.b.state4(now_s))).length() == 0, "B D4 matches")
+  ho_must(rm_d4_diff(before, hc_d4_s4(sc.state4(now_s))).length() == 0, "C D4 matches")
+}
+
+// ── File 5: `lock-handover-crowd-reads.test.ts` ([1]-[2]) ───────────────────
+
+test "b6b1b1 lock-handover-crowd-reads [1]: differential reads at N=50 and N=300 + zero redundant body hashing" {
+  for n in [50, 300] {
+    let w = hc_setup("hc-reads-" + n.to_string(), n - 3, early=true, bob_owner=true)
+    hc_moved_by_stations(w)
+    hc_read(w.rt, w.core)
+
+    // 1. Nothing changed -> GET /lock/heads alone!
+    let mut fa = w.a.asked.length()
+    let mut fb = w.b.asked.length()
+    hc_read(w.rt, w.core)
+    ho_must(hc_lock_reads_of(w.a, fa, w.b, fb) == ["A GET /lock/heads", "B GET /lock/heads"], "unchanged: heads alone")
+
+    // 2. One member's log grows -> that log alone asked via POST /lock/given!
+    let m = w.crowd[3]
+    hc_add_phone(m, n)
+    w.a.bring_log(m.log)
+    w.b.bring_log(m.log)
+    fa = w.a.asked.length()
+    fb = w.b.asked.length()
+    hc_read(w.rt, w.core)
+    let want_one = "{\"logs\":[\"" + m.genesis + "\"],\"bodies\":[]}"
+    let expected_one = hc_sorted([
+      "A GET /lock/heads",
+      "A POST /lock/given " + want_one,
+      "B GET /lock/heads",
+      "B POST /lock/given " + want_one,
+    ])
+    let got_one = hc_lock_reads_of(w.a, fa, w.b, fb)
+    ho_must(got_one == expected_one, "one log grown: " + got_one.join(" | "))
+    ho_must(hc_devices_apart(w.core, w.a, w.core.pair_now_secs()).0 == 0, "new phone in force here")
+
+    // 3. One statement (owner bob removes r3) -> its body and signer's log alone!
+    let moved_entry = w.chain[w.chain.length() - 1]
+    let rem_body = form::Json::Obj([
+      ("ws", lw_s(LW_WS)),
+      ("kind", lw_s("member.remove")),
+      ("sub", lw_s("r3")),
+      ("cancels", form::Json::Arr([lw_s(lw_hash(moved_entry))])),
+      ("prev", form::Json::Null),
+      ("salt", lw_s("71717171717171717171717171717171")),
+    ])
+    let rem_h = mv_body_hash(rem_body)
+    let _ = b6b1_append_statement(w.bob.log, w.bob.seed, "r2", rem_body)
+    w.a.bring_log(w.bob.log)
+    w.b.bring_log(w.bob.log)
+    w.a.bodies.set(rem_h, rem_body)
+    w.b.bodies.set(rem_h, rem_body)
+    fa = w.a.asked.length()
+    fb = w.b.asked.length()
+    hc_read(w.rt, w.core)
+    let want_stmt = "{\"logs\":[\"" + w.bob.genesis + "\"],\"bodies\":[\"" + rem_h + "\"]}"
+    let expected_stmt = hc_sorted([
+      "A GET /lock/heads",
+      "A POST /lock/given " + want_stmt,
+      "B GET /lock/heads",
+      "B POST /lock/given " + want_stmt,
+    ])
+    let got_stmt = hc_lock_reads_of(w.a, fa, w.b, fb)
+    ho_must(got_stmt == expected_stmt, "one statement: " + got_stmt.join(" | "))
+    match w.core.held_effective_lock(LW_WS) {
+      Some(ef) => ho_must(!ef.state.members.contains("r3"), "r3 out in force here")
+      None => panic("no effective lock")
+    }
+
+    // 4. Unchanged read with body held -> memoized, ZERO body hashes computed again (Bug #4)!
+    hc_read(w.rt, w.core)
+    let hashes_before = w.core.lock_read_part(LW_WS).body_hashes_computed
+    fa = w.a.asked.length()
+    fb = w.b.asked.length()
+    hc_read(w.rt, w.core)
+    let hashes_delta = w.core.lock_read_part(LW_WS).body_hashes_computed - hashes_before
+    ho_must(hc_lock_reads_of(w.a, fa, w.b, fb) == ["A GET /lock/heads", "B GET /lock/heads"], "unchanged with body held: heads alone")
+    ho_must(hashes_delta == 0, "Bug #4: zero bodies hashed on unchanged read, got " + hashes_delta.to_string())
+
+    // 5. Station B without `heads` -> read whole (`GET /lock/bodies` + `GET /lock/logs`) on B!
+    w.b.no_heads = true
+    fa = w.a.asked.length()
+    fb = w.b.asked.length()
+    hc_read(w.rt, w.core)
+    let got_old = hc_lock_reads_of(w.a, fa, w.b, fb)
+    ho_must(got_old == ["A GET /lock/heads", "B GET /lock/bodies", "B GET /lock/logs"], "B whole: " + got_old.join(" | "))
+  }
+}
+
+test "b6b1b1 lock-handover-crowd-reads [2]: short POST /lock/given does not stand, rereads on resumed SSE stream, then stands once whole" {
+  let w = hc_setup("hc-reads-short", 2, early=true, bob_owner=true)
+  hc_moved_by_stations(w)
+  hc_read(w.rt, w.core)
+  let at_a = LW_WS + "/" + w.a.id
+  ho_must(w.core.lock_station_read_stands(at_a), "initial whole read stands")
+
+  // Grow one member's log while both stations answer POST /lock/given short (empty).
+  let m = w.crowd[1]
+  hc_add_phone(m, 99)
+  w.a.bring_log(m.log)
+  w.b.bring_log(m.log)
+  w.a.short_given = true
+  w.b.short_given = true
+  hc_read(w.rt, w.core)
+  ho_must(!w.core.lock_station_read_stands(at_a), "short given: read does NOT stand")
+
+  // Resumed SSE stream (`stillfail-resumed: 1`) triggers lock refresh for A!
+  w.a.short_given = false
+  w.b.short_given = false
+  w.core.live = true
+  let count_lock_gets = fn(from : Int) -> Int {
+    let mut c = 0
+    for i in from..<w.a.asked.length() {
+      let (meth, path, _) = w.a.asked[i]
+      if meth == "GET" && (path == "/lock" || path.starts_with("/lock?")) {
+        c += 1
+      }
+    }
+    c
+  }
+  let mut from_a = w.a.asked.length()
+  w.core.events.last_stream_resumed = true
+  (w.core.events.on_connected)()
+  let _ = w.rt.run_ready()
+  w.rt.advance(LOCK_OTHERS_MS + 50)
+  let _ = w.rt.run_ready()
+  ho_must(count_lock_gets(from_a) == 1, "short given reread once on resumed stream")
+  ho_must(w.core.lock_station_read_stands(at_a), "given whole now: stands")
+
+  // Next resumed SSE stream performs ZERO GET /lock rereads!
+  from_a = w.a.asked.length()
+  w.core.events.last_stream_resumed = true
+  (w.core.events.on_connected)()
+  let _ = w.rt.run_ready()
+  w.rt.advance(200)
+  let _ = w.rt.run_ready()
+  ho_must(count_lock_gets(from_a) == 0, "standing read: zero GET /lock on resumed stream")
+}

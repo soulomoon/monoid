@@ -1,0 +1,200 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_shim"
+import "js_json"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// Domain 6 parity tests (host_upkeep Part 3 - Memory follow & watch):
+// Completes remaining assertions from station/test/memory-follow.test.ts:
+// - followed_dirs watches only memory directories (excludes repos, node_modules, .git, __pycache__, built-in skills, invalid workspace names)
+// - FOLLOW_MOST cap bounds watched directory count
+// - Real OS inotify/kqueue watch creation, clear, unwatch, and dir_identity change on delete+recreate
+
+test "parity(memory-follow): followed_dirs watches only memory directories and excludes clones, caches, and built-in skills" {
+  let root = d6_tmpdir("mem-follow")
+  debug_assert(station_sys::write_file_atomic(root + "/MEMORY.md", "x\n".to_bytes()), "MEMORY.md")
+  debug_assert(station_sys::write_file_atomic(root + "/presets.json", "{}".to_bytes()), "presets.json")
+  for i in 0..<20 {
+    debug_assert(station_sys::mkdir_p(root + "/repos/big/src/m" + i.to_string()), "repos dir")
+  }
+  debug_assert(station_sys::mkdir_p(root + "/skills/a/scripts"), "skills/a/scripts")
+  debug_assert(station_sys::write_file_atomic(root + "/skills/a/SKILL.md", "x\n".to_bytes()), "SKILL.md")
+  for i in 0..<20 {
+    debug_assert(station_sys::mkdir_p(root + "/skills/a/node_modules/p" + i.to_string() + "/lib"), "node_modules")
+  }
+  debug_assert(station_sys::mkdir_p(root + "/skills/a/.git/objects/00"), ".git")
+  debug_assert(station_sys::mkdir_p(root + "/skills/a/__pycache__"), "__pycache__")
+  debug_assert(station_sys::mkdir_p(root + "/skills/stillfail-chats"), "builtin skill")
+  debug_assert(station_sys::mkdir_p(root + "/workspaces/W1/skills/b/lib"), "ws skill")
+  debug_assert(station_sys::mkdir_p(root + "/workspaces/W1/junk/deep"), "ws junk")
+  debug_assert(station_sys::write_file_atomic(root + "/workspaces/W1/MEMORY.md", "x\n".to_bytes()), "ws MEMORY.md")
+  debug_assert(station_sys::mkdir_p(root + "/workspaces/not a workspace/skills"), "bad ws")
+
+  let got = followed_dirs_bounded(root, FOLLOW_MOST).0
+  let want = [
+    "",
+    "skills",
+    "skills/a",
+    "skills/a/scripts",
+    "workspaces",
+    "workspaces/W1",
+    "workspaces/W1/skills",
+    "workspaces/W1/skills/b",
+    "workspaces/W1/skills/b/lib",
+  ]
+  debug_assert(got.length() == want.length(), "expected 9 followed dirs, got " + got.length().to_string())
+  for w in want {
+    debug_assert(got.contains(w), "missing followed dir: " + w)
+  }
+  d6_cleanup(root)
+}
+
+test "parity(memory-follow): real OS watch handles directory create, write, delete, and dir_identity rotation" {
+  if station_sys::os_name() == "win32" { return }
+  let root = d6_tmpdir("mem-inotify")
+  let sub = root + "/skills/c/refs"
+  debug_assert(station_sys::mkdir_p(sub), "mkdir skills/c/refs")
+  let id1 = dir_identity(sub)
+  debug_assert(id1 != "", "dir_identity non-empty")
+
+  let fd = hu_memory_watch(sub.as_cstr())
+  debug_assert(fd >= 0, "hu_memory_watch opened valid fd")
+  // Trigger a real filesystem event in the watched directory and drain it cleanly.
+  debug_assert(station_sys::write_file_atomic(sub + "/x.md", "hello\n".to_bytes()), "write x.md")
+  let _ = hu_memory_clear(fd)
+  hu_memory_unwatch(fd)
+
+  // Remove and recreate directory: followed_dirs drops it while gone and dir_identity tracks replacement.
+  let _ = upkeep_rm_rf_one_fs(root.as_cstr(), (root + "/skills/c").as_cstr(), -1, 30000)
+  debug_assert(!followed_dirs_bounded(root, FOLLOW_MOST).0.contains("skills/c/refs"), "removed dir no longer in followed_dirs")
+  debug_assert(dir_identity(sub) == "", "removed dir has empty identity")
+  debug_assert(station_sys::mkdir_p(sub), "recreate skills/c/refs")
+  debug_assert(followed_dirs_bounded(root, FOLLOW_MOST).0.contains("skills/c/refs"), "recreated dir back in followed_dirs")
+  d6_cleanup(root)
+}
+
+test "parity(replica-manifest): take_back with transcriptManifest counts missing transcript chunk (chat-first) and fails closed on corrupted manifest" {
+  let base = d6_tmpdir("rman")
+  let src = base + "/src"
+  let dst_miss = base + "/dst-miss"
+  let dst_bad = base + "/dst-bad"
+  debug_assert(station_sys::mkdir_p(src + "/transcripts/agy"), "mkdir src tr")
+  debug_assert(station_sys::mkdir_p(dst_miss) && station_sys::mkdir_p(dst_bad), "mkdir dsts")
+
+  let tr_file = src + "/transcripts/agy/conv-m1.jsonl"
+  let sb = StringBuilder::new()
+  for i in 0..<40 {
+    sb.write_string("{\"type\":\"step\",\"i\":" + i.to_string() + ",\"payload\":\"0123456789abcdef0123456789abcdef\"}\n")
+  }
+  debug_assert(station_sys::write_file_atomic(tr_file, sb.to_string().to_bytes()), "write transcript")
+
+  let db = match sql_db::Db::create(src + "/stillfail.db") { Ok(d) => d; Err(e) => { d6_cleanup(base); panic(e.message) } }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init src schema")
+  let seed = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, runtime_session_id, token, created_at, last_active_at, ws) VALUES ('chat:m1', 'chat', 'thread', 'agy', 'p1', ?1, 'conv-m1', 'tok-m1', 1, 1, NULL)", [base_codec::json_str(src + "/sessions/chat/m1/workspace")])?
+    let _ = t.run("INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (1, 'chat', 'CHAT', '1.1', 'Manifest Chat', 'p@x', 1)", [])?
+    let _ = t.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, 'chat:m1', 'chat', 1)", [])?
+    let _ = t.run("INSERT INTO entries (thread, n, ts, author_kind, author, kind, text, at) VALUES (1, 1, '1.1', 'person', 'p@x', 'message', 'keep this chat', 10)", [])?
+    Ok(())
+  })
+  debug_assert(seed.is_ok(), "seed manifest chat")
+  db.close()
+
+  // Export with compact_heads=true and transcripts enabled!
+  let exp_res = with_files(src, fn(_files : builders_replica::Files) -> Result[(String, String), String] {
+    let client = builders_core::ShellClient::new()
+    let exp = builders_replica::Exporter::new(client, "/", src + "/stillfail.db", src + "/replica", src, D6_ORIGIN, fn() -> Double { 1700000000000.0 }, chunk_bytes=512, compact_heads=true)?
+    exp.set_places(d6_places_home())
+    let told_tr = match js_json::parse("{\"sessions\":[\"chat:m1\"],\"threads\":[1],\"removedSessions\":[],\"removedThreads\":[],\"transcripts\":[\"chat:m1\"],\"noTranscripts\":false}") { Ok(v) => v; Err(e) => return Err(e) }
+    let mut head_j = base_codec::json_null()
+    for _ in 0..<10 {
+      let p = jv(exp.pass(told_tr)?)
+      match base_codec::json_get(jget(p, "heads"), D6_HOME) { Some(Obj(_)) => head_j = jget(jget(p, "heads"), D6_HOME); _ => () }
+      match base_codec::json_get(p, "more") { Some(Bool(true)) => continue; _ => break }
+    }
+    exp.close()
+    let gen = jstr(head_j, "gen")
+    let root_hash = jstr(head_j, "transcriptManifest")
+    debug_assert(gen != "" && root_hash.length() == 64, "compact head has transcriptManifest root hash: " + base_codec::json_stringify(head_j))
+    Ok((gen, base_codec::json_stringify(head_j)))
+  })
+  let (gen, compact_head_str) = match exp_res { Ok(v) => v; Err(e) => { d6_cleanup(base); panic("export failed: " + e) } }
+
+  // Helper to stage restore copy with compact head + manifest blobs, optionally dropping a chunk or corrupting root.
+  let stage_and_restore = fn(dst : String, drop_chunk : Bool, corrupt_root : Bool) -> base_codec::Json {
+    let ddb = match sql_db::Db::create(dst + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(ddb, 1).is_ok(), "init dst schema")
+    ddb.close()
+    let copy_gen = dst + "/restore/copy/" + gen
+    let copy_files = dst + "/restore/copy/files"
+    let src_gen = src + "/replica/own/" + D6_HOME + "/" + gen
+    debug_assert(station_sys::mkdir_p(copy_gen + "/log") && station_sys::mkdir_p(copy_files), "mkdir dst restore")
+    debug_assert(station_sys::write_file_atomic(copy_gen + "/head.json", compact_head_str.to_bytes()), "write compact head")
+    for bname in station_sys::read_dir(src_gen + "/log").unwrap_or([]) {
+      let bb = match station_sys::read_file_strict(src_gen + "/log/" + bname) { Ok(b) => b; Err(_) => panic("read batch") }
+      debug_assert(station_sys::write_file_atomic(copy_gen + "/log/" + bname, bb), "copy batch")
+    }
+    // Copy manifest root + leaves from <src>/replica/manifests/
+    let root_hash = match base_codec::json_parse(compact_head_str) { Ok(j) => jstr(j, "transcriptManifest"); _ => "" }
+    for mname in station_sys::read_dir(src + "/replica/manifests").unwrap_or([]) {
+      let mb = match station_sys::read_file_strict(src + "/replica/manifests/" + mname) { Ok(b) => b; Err(_) => panic("read manifest") }
+      if corrupt_root && mname == root_hash {
+        debug_assert(station_sys::write_file_atomic(copy_files + "/" + mname, "{corrupt".to_bytes()), "write corrupt root")
+      } else {
+        debug_assert(station_sys::write_file_atomic(copy_files + "/" + mname, mb), "copy manifest")
+      }
+    }
+    // Copy transcript chunks from <src>/replica/chunks/ (flat or 2-hex prefix subdirs), skipping first chunk if drop_chunk=true.
+    let mut skipped_one = false
+    let mut total_chunks = 0
+    for cname in station_sys::read_dir(src + "/replica/chunks").unwrap_or([]) {
+      let cpath = src + "/replica/chunks/" + cname
+      if file_size(cpath) < 0L {
+        for sub in station_sys::read_dir(cpath).unwrap_or([]) {
+          total_chunks += 1
+          if drop_chunk && !skipped_one { skipped_one = true; continue }
+          let cb = match station_sys::read_file_strict(cpath + "/" + sub) { Ok(b) => b; Err(_) => panic("read chunk " + sub) }
+          debug_assert(station_sys::write_file_atomic(copy_files + "/" + sub, cb), "copy chunk " + sub)
+        }
+      } else {
+        total_chunks += 1
+        if drop_chunk && !skipped_one { skipped_one = true; continue }
+        let cb = match station_sys::read_file_strict(cpath) { Ok(b) => b; Err(_) => panic("read chunk " + cname) }
+        debug_assert(station_sys::write_file_atomic(copy_files + "/" + cname, cb), "copy chunk " + cname)
+      }
+    }
+    debug_assert(total_chunks >= 1, "exported at least 1 transcript chunk")
+    let ready = base_codec::json_stringify(base_codec::json_obj([
+      ("origin", base_codec::json_str(D6_ORIGIN)),
+      ("workspace", base_codec::json_str(D6_HOME)),
+      ("gen", base_codec::json_str(gen)),
+      ("name", base_codec::json_str("src-station")),
+      ("from", base_codec::json_str("peer-1")),
+    ]))
+    debug_assert(station_sys::write_file_atomic(dst + "/restore/ready.json", ready.to_bytes()), "write ready")
+    let out_res = with_files(dst, fn(_files : builders_replica::Files) -> Result[base_codec::Json, String] {
+      let client = builders_core::ShellClient::new()
+      let _ = builders_replica::take_back(client, "/", dst, dst + "/stillfail.db", 1700000002000.0)?
+      let raw = match station_sys::read_file_strict(dst + "/replica/restored.json") {
+        Ok(b) => b.to_string()
+        Err(_) => return Err("restored.json missing")
+      }
+      match base_codec::json_parse(raw) { Ok(j) => Ok(j); Err(e) => Err(e) }
+    })
+    match out_res { Ok(j) => j; Err(e) => panic("take_back err: " + e) }
+  }
+
+  // 1) Missing single transcript chunk -> chat-first restore succeeds (error == null) with missing >= 1.
+  let out_miss = stage_and_restore(dst_miss, true, false)
+  debug_assert(jget(out_miss, "error") is Null, "missing chunk restore succeeds: " + base_codec::json_stringify(out_miss))
+  let miss_n = match base_codec::json_get(out_miss, "missing") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+  debug_assert(miss_n >= 1, "missing chunk counted >= 1, got " + miss_n.to_string() + " out=" + base_codec::json_stringify(out_miss) + " head=" + compact_head_str)
+
+  // 2) Corrupted manifest root -> fail-closed (error != null).
+  let out_bad = stage_and_restore(dst_bad, false, true)
+  debug_assert(!(jget(out_bad, "error") is Null), "corrupted manifest must fail closed: " + base_codec::json_stringify(out_bad))
+  d6_cleanup(base)
+}

@@ -23,6 +23,29 @@ test("only loopback callbacks, this origin's and the console's web callbacks (ne
   assert.equal(validRedirect(env, "monoid-beta://auth/callback"), true);
   for (const url of ["stillfail://auth/callback?x=1", "monoid://auth/callback?x=1", "monoid://evil/callback", "MONOID://auth/callback", "ember://auth/callback", "stillfail://auth/callback/", "stillfail://evil/callback", "STILLFAIL://auth/callback", "https://old.relay.example/auth/callback?x=1", "https://old.relay.example.evil/auth/callback", "https://evil.old.relay.example/auth/callback", "ember://auth/callback?x=1", "ember://auth/callback/", "ember://auth/callback#x", "ember://evil/callback", "ember://auth/other", "ember:/auth/callback", "EMBER://auth/callback", "ember://user@auth/callback", "embers://auth/callback", "http://127.0.0.1/oauth/callback", "https://127.0.0.1:43025/oauth/callback", "http://evil.example/oauth/callback", "http://127.0.0.1:43025/oauth/callback?next=https://x", "http://user@127.0.0.1:1234/oauth/callback", "https://relay.example/auth/callback?x=1", "https://evil.example/auth/callback", "https://admin.relay.example/auth/callback?x=1", "https://admin.relay.example/auth/callback/", "https://admin.relay.example/oauth/callback", "http://admin.relay.example/auth/callback", "https://evil.admin.relay.example/auth/callback", "https://admin.relay.example.evil/auth/callback"]) assert.equal(validRedirect(env, url), false);
 });
+test("OAUTH_EXTRA_ORIGINS accepts only exact configured https origins at /oauth/callback", () => {
+  const extra = {
+    ...env,
+    OAUTH_EXTRA_ORIGINS: "https://pool.monoid.build, https://ops.example.test:8443, http://insecure.example, https://bad.example/path, https://user@cred.example",
+  } as Env;
+  assert.equal(validRedirect(extra, "https://pool.monoid.build/oauth/callback"), true);
+  assert.equal(validRedirect(extra, "https://ops.example.test:8443/oauth/callback"), true);
+  for (const url of [
+    "https://pool.monoid.build/auth/callback",
+    "https://pool.monoid.build/oauth/callback/",
+    "https://pool.monoid.build/oauth/callback?next=https://evil.example",
+    "https://pool.monoid.build/oauth/callback#frag",
+    "https://evil.pool.monoid.build/oauth/callback",
+    "https://pool.monoid.build.evil/oauth/callback",
+    "http://pool.monoid.build/oauth/callback",
+    "http://insecure.example/oauth/callback",
+    "https://bad.example/oauth/callback",
+    "https://cred.example/oauth/callback",
+  ]) {
+    assert.equal(validRedirect(extra, url), false, url);
+  }
+  assert.equal(validRedirect(env, "https://pool.monoid.build/oauth/callback"), false);
+});
 test("JWTs separate access/refresh, audience, signature, expiry and malformed inputs", async () => {
   const claims = { sub: "google-sub", email: "user@example.test", sid: ulid() };
   const token = await signToken(env, "access", claims, nowSeconds() + ACCESS_TTL_SEC);

@@ -1,9 +1,8 @@
 // What a viewer marks on chats and sessions, written straight to the store (admin/mod.rs): read positions, names,
 // pins, keeping, dismissing, closing a card, widget states. What needs a running session (messages, archiving, stopping)
 // is the hub's (routes/hub.ts).
-import { type Request, type Answer, error, segment, ok, Refused, input } from "../request.ts";
+import { type Request, type Answer, codedError, codedRefusal, genericRefusal, segment, ok, Refused, input, saidRefusal, thrownAnswer } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
-import { tr } from "../../ops/i18n.ts";
 import { STILLFAIL_SURFACE, cardOfEntry } from "../../store/rows.ts";
 import type { Store } from "../../store/store.ts";
 import { matchCloseCardOption } from "../../store/card-choice.ts";
@@ -37,21 +36,20 @@ function whole(v: unknown, min: number): number | null {
 export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
   /// Answered by the store, its refusals as `{error}`; 503 while there is no store (a station starting).
   const write = async (f: (s: Store) => Promise<Answer> | Answer): Promise<Answer> => {
-    if (store === undefined) return error(503, "station starting");
+    if (store === undefined) return codedError(503, "station starting", "station.refused.station.starting");
     try {
       return await f(store);
     } catch (e) {
-      if (e instanceof Refused) return error(e.status, e.message);
-      return error(500, (e as Error).message);
+      return thrownAnswer(e, 500);
     }
   };
   const session = (s: Store, key: string) => {
-    if (s.getSession(key) === null) throw new Refused(404, `unknown session ${key}`);
+    if (s.getSession(key) === null) throw codedRefusal(404, `unknown session ${key}`, "station.refused.chat.gone");
   };
   const thread = (s: Store, id: string) => {
     const n = /^[+-]?\d+$/.test(id) ? Number(id) : NaN;
     const found = Number.isSafeInteger(n) ? s.getThread(n) : null;
-    if (found === null) throw new Refused(404, `unknown thread ${id}`);
+    if (found === null) throw codedRefusal(404, `unknown thread ${id}`, "station.refused.chat.gone");
     return found;
   };
   const threadView = (r: Request, id: number) => read(r, "thread", { id: String(id), viewer: r.viewer, lang: r.lang });
@@ -127,24 +125,24 @@ export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
           switch (action) {
             case "hidden": {
               const hidden = input(r).hidden;
-              if (typeof hidden !== "boolean") throw new Refused(400, "hidden must be a boolean");
+              if (typeof hidden !== "boolean") throw genericRefusal(400, "hidden must be a boolean");
               s.setChatHidden(viewer, t.id, hidden);
               return ok({ hidden });
             }
             case "muted": {
               const muted = input(r).muted;
-              if (typeof muted !== "boolean") throw new Refused(400, "muted must be a boolean");
+              if (typeof muted !== "boolean") throw genericRefusal(400, "muted must be a boolean");
               s.setChatMuted(viewer, t.id, muted);
               return ok({ muted });
             }
             case "read": {
               const n = whole(input(r).n, 0);
-              if (n === null) throw new Refused(400, tr(r.lang, "station.admin.badN"));
+              if (n === null) throw saidRefusal(r.lang, 400, "station.admin.badN");
               return ok({ viewer, thread: t.id, n: s.setRead(viewer, t.id, n) });
             }
             // A chat named by hand; no name (or an empty one) names it by its first message again.
             case "title": {
-              if (t.surface !== STILLFAIL_SURFACE) throw new Refused(400, tr(r.lang, "station.admin.renameOnlyStillfail"));
+              if (t.surface !== STILLFAIL_SURFACE) throw saidRefusal(r.lang, 400, "station.admin.renameOnlyStillfail");
               s.setThreadTitle(t.id, title(input(r)));
               return threadView(r, t.id);
             }
@@ -155,10 +153,10 @@ export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
             // theirs; still pending for everyone else.
             case "dismissed": {
               const n = whole(input(r).n, 1);
-              if (n === null) throw new Refused(400, tr(r.lang, "station.admin.badN"));
+              if (n === null) throw saidRefusal(r.lang, 400, "station.admin.badN");
               const asked = s.entriesBetween(t.id, n, n)[0];
               if (asked === undefined || (cardOfEntry(asked) === undefined && asked.authorKind !== "agent")) {
-                throw new Refused(404, tr(r.lang, "station.admin.nothingWaiting"));
+                throw saidRefusal(r.lang, 404, "station.admin.nothingWaiting");
               }
               s.dismiss(viewer, t.id, n);
               return ok({ dismissed: { thread: t.id, n } });
@@ -167,11 +165,11 @@ export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
             default: {
               const i = input(r);
               const n = typeof i.n === "number" && Number.isSafeInteger(i.n) && i.n > 0 ? i.n : null;
-              if (n === null) throw new Refused(400, tr(r.lang, "station.admin.badN"));
+              if (n === null) throw saidRefusal(r.lang, 400, "station.admin.badN");
               // (the chosen option's label, its id, or both: card-choice.ts says which decides)
               const option = typeof i.option === "string" ? i.option.trim() : "";
               const optionId = typeof i.optionId === "string" ? i.optionId.trim() : "";
-              if (option === "" && optionId === "") throw new Refused(400, tr(r.lang, "station.admin.badOption"));
+              if (option === "" && optionId === "") throw saidRefusal(r.lang, 400, "station.admin.badOption");
               // (a part's own card, a station's retirement's: who may choose on it is the part's to say, as this member)
               const asked = s.entriesBetween(t.id, n, n)[0];
               const card = asked === undefined ? undefined : cardOfEntry(asked);
@@ -179,7 +177,7 @@ export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
               const at = { thread: t.id, n, ts: asked?.ts ?? null };
               const why = own?.may(r.viewer, card, at) ?? null;
               if (why !== null) throw new Refused(403, why);
-              if (!s.closeCard(viewer, t.id, n, option, r.lang, optionId || undefined)) throw new Refused(409, tr(r.lang, "station.admin.waitChanged"));
+              if (!s.closeCard(viewer, t.id, n, option, r.lang, optionId || undefined)) throw saidRefusal(r.lang, 409, "station.admin.waitChanged");
               // (the part is told the card's own label and only an id the card gives that option, never the words a
               // device showed it in: an id asked for on a card from before ids decides nothing)
               const matched = card !== undefined && card !== null ? matchCloseCardOption(card, option, optionId || undefined) : null;

@@ -204,9 +204,11 @@ export class Composers {
   value(key: string): unknown {
     const s = this.#state(key);
     const uploading = s.files.some((f) => !f.done && !f.error && !f.waits && !named(f));
-    const ready = (s.text.trim() !== "" || s.files.some((f) => !f.error) || s.quotes.length > 0) && !s.starting && !s.files.some((f) => f.pasted && f.error);
+    // Not while a file of it failed: sent so, the message went without it and nothing said so. It is sent up again
+    // (`retryable`) or taken out first.
+    const ready = (s.text.trim() !== "" || s.files.length > 0 || s.quotes.length > 0) && !s.starting && !s.files.some((f) => f.error);
     // Nothing said for what is not (yet): a file not up has no `done`, one not failed no `error`.
-    const shown = ({ done, error, quote: _, ...f }: ComposerFile) => ({ ...f, ...(done !== null ? { done } : {}), ...(error !== null ? { error } : {}) });
+    const shown = ({ done, error, quote: _, ...f }: ComposerFile) => ({ ...f, ...(done !== null ? { done } : {}), ...(error !== null ? { error, ...(this.#retryable(f.id) ? { retryable: true } : {}) } : {}) });
     return {
       text: s.text, rev: s.rev, ...(s.focus !== null ? { focus: s.focus } : {}),
       // A quote's picture in it, not among the files.
@@ -401,6 +403,19 @@ export class Composers {
     else this.#inner.data.setSoon(topic, draft);
   }
 
+  /// Commit this draft before a caller can close the window that owns it.
+  persistDraft(key: string): Effect.Effect<void, CoreError> {
+    key = this.#keys(key)[0]!;
+    const at = this.#at(key);
+    if (at === null) return Effect.void;
+    const data = this.#inner.data;
+    const db = data.verifiedOf(at[0]);
+    if (!data.isPersistentDb(db)) return Effect.fail(new CoreError("storage", "workspace account database is not on disk"));
+    // Save the current draft even when a retry added no new text or links.
+    this.#save(key, this.#state(key), true);
+    return Effect.mapError(db.writtenDurable, (error) => new CoreError("storage", error.message));
+  }
+
   /// The creation reply arrived: join any live composers before their next edit or upload update.
   made(station: string, key: string): void {
     this.#state(`${station}:${key}`);
@@ -535,6 +550,26 @@ export class Composers {
     return this.#changed(key, s);
   }
 
+  /// Files of a message that did not go, back in what is written as it is taken back to be written again (编辑 under
+  /// it): each as the station keeps it already (its `path` there), so nothing goes up; one what is written holds
+  /// already is not put twice. One the station does not have yet (`upload:<id>`) is not put: the page says so.
+  attach(key: string, files: J[]): number {
+    const s = this.#state(key);
+    const held = new Set(s.files.map((f) => (isObject(f.done) ? f.done.path : undefined)));
+    const back: ComposerFile[] = [];
+    for (const f of files) {
+      if (!isObject(f) || typeof f.path !== "string" || f.path === "" || f.path.startsWith("upload:") || held.has(f.path)) continue;
+      held.add(f.path);
+      // (a picture's size, as the station keeps it: its place is held from the first)
+      const [fw, fh] = [f.width, f.height];
+      const sized = typeof fw === "number" && typeof fh === "number" && Number.isInteger(fw) && Number.isInteger(fh) && fw > 0 && fh > 0 ? { width: fw, height: fh } : {};
+      back.push({ id: localId("back"), name: String(f.name ?? ""), size: Number(f.size ?? 0), ...sized, done: f, error: null });
+    }
+    if (back.length === 0) return s.version;
+    s.files = [...s.files, ...back];
+    return this.#changed(key, s);
+  }
+
   focused(key: string): number {
     const s = this.#state(key);
     if (s.focus === null) return s.version;
@@ -613,6 +648,13 @@ export class Composers {
       } else this.#upload(key, held.station, held.file);
     }
     return this.#changed(key, s);
+  }
+
+  /// A failed file can be sent up again (`retry`): its upload failed and what it is read of is still held. One that
+  /// never went (too big, its source gone with a restart) cannot: it is only taken out.
+  #retryable(id: string): boolean {
+    const upload = this.#uploads.get(id);
+    return Boolean(upload?.error && upload.file);
   }
 
   /// A file that failed to go up, sent up again from what was kept of it (a failed upload keeps its source). One that
@@ -1244,6 +1286,8 @@ export function parseComposer(name: string, params: unknown): Call | null {
       return { kind: "composer", key, act: { comment: str(p, "id"), words: strOr(p, "comment") ?? "" } };
     case "unquote":
       return { kind: "composer", key, act: { unquote: str(p, "id") } };
+    case "attach":
+      return { kind: "composer", key, act: { attach: Array.isArray(p.files) ? p.files : [] } };
     case "focused":
       return { kind: "composer", key, act: { focused: true } };
     case "error":
@@ -1300,7 +1344,7 @@ export type ComposerAct =
   | { text: string } | { append: string } | { quote: ComposerQuote; focus: boolean; attachment?: J; fileId?: string } | { comment: string; words: string }
   | { unquote: string } | { focused: true } | { error: string | null } | { starting: boolean } | { add: FileIn[]; station: string }
   | { remove: string } | { retry: string } | { mode: "path" | "file"; file: string } | { take: true; station: string | null; words: string | null } | { recall: Record<string, string> | null } | { restore: true; error: string | null; unlessWritten: boolean } | { carry: string }
-  | { picture: string };
+  | { picture: string } | { attach: J[] };
 
 export function install(): void {
   handlers.composer = (inner, call) => {
@@ -1315,6 +1359,7 @@ export function install(): void {
       if ("quote" in a) return { version: all.quote(c.key, a.quote, a.focus, a.attachment, a.fileId) };
       if ("comment" in a) return { version: all.comment(c.key, a.comment, a.words) };
       if ("unquote" in a) return { version: all.unquote(c.key, a.unquote) };
+      if ("attach" in a) return { version: all.attach(c.key, a.attach) };
       if ("focused" in a) return { version: all.focused(c.key) };
       if ("error" in a && !("restore" in a)) return { version: all.error(c.key, a.error) };
       if ("starting" in a) return { version: all.starting(c.key, a.starting) };

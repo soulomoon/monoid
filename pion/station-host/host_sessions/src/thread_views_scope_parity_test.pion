@@ -1,0 +1,324 @@
+import "base_codec"
+import "builders_core"
+import "builders_legacy"
+import "host_native"
+import "reader_data"
+import "readops_chats"
+import "readops_core"
+import "readops_views"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn tvs_viewer(ws : String, home : Bool) -> base_codec::Json {
+  base_codec::json_obj([
+    ("sub", base_codec::json_str("u")),
+    ("email", base_codec::json_str("ann@example.com")),
+    ("name", base_codec::json_str("Ann")),
+    ("role", base_codec::json_str("member")),
+    ("workspace", base_codec::json_str(ws)),
+    ("device", base_codec::json_str("dev")),
+    ("home", base_codec::json_bool(home)),
+  ])
+}
+
+fn tvs_threads_args(ws : String, home : Bool, session : Option[String]) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [("viewer", tvs_viewer(ws, home))]
+  match session { Some(s) => fs.push(("session", base_codec::json_str(s))); None => () }
+  base_codec::json_obj(fs)
+}
+
+fn tvs_thread_args(ws : String, home : Bool, id : Int64) -> base_codec::Json {
+  base_codec::json_obj([("viewer", tvs_viewer(ws, home)), ("id", base_codec::json_str(id.to_string()))])
+}
+
+fn tvs_ids_from_str(s : String) -> Array[Int64] {
+  match base_codec::json_parse(s) {
+    Ok(j) => tvs_ids(j)
+    Err(_) => []
+  }
+}
+
+fn tvs_err_msg(e : readops_core::ReadError) -> String {
+  match e {
+    readops_core::ReadError::Sql(se) => "sql: " + se.message
+    readops_core::ReadError::Refused(code, msg) => "refused(" + code.to_string() + "): " + msg
+    readops_core::ReadError::RefusedCoded(code, msg, _) => "refused(" + code.to_string() + "): " + msg
+    readops_core::ReadError::App(m) => "app: " + m
+  }
+}
+
+fn tvs_fixture(db : sql_db::Db) -> (Int64, Int64, Int64, Int64, Int64, Int64) {
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(read_indexes(db).is_ok(), "read_indexes")
+  let seed_sess = fn(key : String, ws : Option[String]) -> Unit {
+    let wv = match ws { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+    debug_assert(
+      db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,'ember','s','claude','cc','/w',?1,1,1,'ann@example.com',?2)", [base_codec::json_str(key), wv]).is_ok(),
+      "seed " + key,
+    )
+  }
+  seed_sess("a", Some("A"))
+  seed_sess("b", Some("B"))
+  seed_sess("home", None)
+  let add = fn(name : String, members : Array[String]) -> Int64 {
+    let home_val = if members.length() > 0 { base_codec::json_str(members[0]) } else { base_codec::json_null() }
+    debug_assert(
+      db.run("INSERT INTO threads(surface,channel,thread_ts,title,created_by,home,created_at) VALUES('slack:one','C1',?1,?1,'ann@example.com',?2,1)", [base_codec::json_str(name), home_val]).is_ok(),
+      "open " + name,
+    )
+    let tid = match db.first("SELECT id FROM threads WHERE thread_ts=?1", [base_codec::json_str(name)]) {
+      Ok(Some(r)) => match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => panic("no id") }
+      _ => panic("missing " + name)
+    }
+    for m in members {
+      debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [sql_db::int64_to_json(tid), base_codec::json_str(m)]).is_ok(), "join " + m)
+    }
+    tid
+  }
+  let a = add("a-only", ["a"])
+  let b = add("b-only", ["b"])
+  let shared = add("shared", ["a", "b"])
+  let home_t = add("home-only", ["home"])
+  let missing = add("missing-session", ["missing"])
+  let empty = add("empty", [])
+  (a, b, shared, home_t, missing, empty)
+}
+
+fn tvs_ids(j : base_codec::Json) -> Array[Int64] {
+  let out : Array[Int64] = []
+  match j {
+    base_codec::Json::Arr(items) => {
+      for item in items {
+        match item {
+          base_codec::Json::Obj(fs) => {
+            for f in fs {
+              if f.0 == "id" {
+                match f.1 { base_codec::Json::Num(v, _) => out.push(v.to_int64()); _ => () }
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+test "parity(thread-views-scope): workspace isolation under legacy edits, shared/home/missing semantics, missing sessions_ws, old schema, snapshot consistency, and archived led opener" {
+  let base = "/tmp/host-sessions-tvs-snap-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  debug_assert(host_native::acquire_shell(base), "acquire_shell")
+  // 1. Shared, home, missing-session, empty visibility + missing sessions_ws index fallback
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  let (a, b, shared, home_t, missing, empty) = tvs_fixture(db)
+  let ids_a = tvs_ids_from_str(mb_c_read_ok(db, base, "threads", tvs_threads_args("A", false, None), "en"))
+  let ids_b = tvs_ids_from_str(mb_c_read_ok(db, base, "threads", tvs_threads_args("B", false, None), "en"))
+  let ids_home = tvs_ids_from_str(mb_c_read_ok(db, base, "threads", tvs_threads_args("A", true, None), "en"))
+  debug_assert(ids_a.length() == 2 && ids_a.contains(a) && ids_a.contains(shared), "ws A sees a-only + shared")
+  debug_assert(ids_b.length() == 2 && ids_b.contains(b) && ids_b.contains(shared), "ws B sees b-only + shared")
+  debug_assert(ids_home.length() == 4 && ids_home.contains(a) && ids_home.contains(shared) && ids_home.contains(home_t) && ids_home.contains(missing), "home sees a, shared, home, missing")
+  debug_assert(!ids_home.contains(empty), "empty thread excluded")
+  let from_b = tvs_ids_from_str(mb_c_read_ok(db, base, "threads", tvs_threads_args("A", false, Some("b")), "en"))
+  debug_assert(from_b.length() == 1 && from_b[0] == shared, "A querying session b sees only shared")
+
+  // Drop sessions_ws index: workspace selection still works
+  debug_assert(db.exec("DROP INDEX IF EXISTS sessions_ws").is_ok(), "drop sessions_ws")
+  let ids_no_idx = tvs_ids_from_str(mb_c_read_ok(db, base, "threads", tvs_threads_args("A", false, None), "en"))
+  debug_assert(ids_no_idx.length() == 2 && ids_no_idx.contains(a) && ids_no_idx.contains(shared), "works without sessions_ws")
+
+  // Archived led sub-chat thread includes its opener in thread and threads views
+  debug_assert(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws,archived_at) VALUES('sub','ember','s','claude','cc','/w','sub',1,1,'ann@example.com','A',50)", []).is_ok(), "seed sub")
+  debug_assert(db.run("INSERT INTO threads(surface,channel,thread_ts,title,created_by,home,created_at,hidden_at) VALUES('slack:one','C1','sub','sub','ann@example.com','sub',1,50)", []).is_ok(), "open sub")
+  let sub_id = match db.first("SELECT id FROM threads WHERE thread_ts='sub'", []) {
+    Ok(Some(r)) => match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => panic("no sub") }
+    _ => panic("missing sub")
+  }
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'sub','ember',1)", [sql_db::int64_to_json(sub_id)]).is_ok(), "join sub")
+  debug_assert(db.run("INSERT INTO opened_chats(child_station,child,parent_station,parent,key,title,link,opener_title,led,created_at) VALUES('','sub','','a','k-sub','Sub',NULL,'Parent',1,10)", []).is_ok(), "insert opened")
+  let single = mb_c_read_ok(db, base, "thread", tvs_thread_args("A", false, sub_id), "en")
+  debug_assert(single.contains("\"Parent\""), "archived led sub-chat includes opener: " + single)
+  db.close()
+
+  // 2. Workspace A list does not wait for workspace B's unindexed legacy edits (B gets 503 pending)
+  let db_leg = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  let (vis_a, away_b, _, _, _, _) = tvs_fixture(db_leg)
+  // Keep only vis_a and away_b clean (remove shared so A has no B thread)
+  debug_assert(db_leg.exec("DELETE FROM thread_sessions WHERE thread NOT IN (" + vis_a.to_string() + "," + away_b.to_string() + ")").is_ok(), "isolate A/B")
+  debug_assert(db_leg.exec("DROP INDEX IF EXISTS entries_edits; DROP INDEX IF EXISTS entries_target").is_ok(), "drop edit indexes")
+  debug_assert(db_leg.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,1,'message',NULL,'person','ann@example.com','other workspace',1)", [sql_db::int64_to_json(away_b)]).is_ok(), "seed away msg")
+  for n in 2..=81 {
+    debug_assert(db_leg.run("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?1,?2,'edit',?3,'agent','worker','edit',?2)", [sql_db::int64_to_json(away_b), base_codec::json_int(n), base_codec::json_int(n + 1000)]).is_ok(), "seed away edit")
+  }
+  debug_assert(station_store::install_legacy_edits(db_leg, prefer_native=false).is_ok(), "install_legacy_edits")
+  let reader = reader_data::Reader::new(builders_core::ShellClient::new(), base, "/")
+  let ask_threads = fn(ws : String, sess : Option[String]) -> Result[reader_data::ReadResult, readops_core::ReadError] {
+    let asked = base_codec::json_obj([
+      ("op", base_codec::json_str("threads")),
+      ("args", tvs_threads_args(ws, false, sess)),
+      ("lang", base_codec::json_str("en")),
+      ("names", base_codec::json_arr([])),
+      ("processes", base_codec::json_arr([])),
+      ("clientKeys", base_codec::json_arr([])),
+    ])
+    db_leg.read_snapshot_err(readops_core::map_sql_err, fn() -> Result[reader_data::ReadResult, readops_core::ReadError] {
+      reader.answer_in_result(db_leg, "threads", asked, readops_core::ReadSignals::new())
+    })
+  }
+  let res_a = ask_threads("A", Some("a"))
+  match res_a {
+    Ok(reader_data::ReadResult::PreSerialized(v)) => debug_assert(tvs_ids_from_str(v).length() == 1 && tvs_ids_from_str(v)[0] == vis_a, "ws A succeeds while B is pending")
+    Ok(reader_data::ReadResult::JsonVal(j)) => debug_assert(tvs_ids(j).length() == 1 && tvs_ids(j)[0] == vis_a, "ws A succeeds while B is pending")
+    Err(e) => panic("ws A should not fail on B's legacy edits: " + tvs_err_msg(e))
+  }
+  let scanned_after_a = match db_leg.first("SELECT scanned FROM legacy_edit_meta WHERE id=1", []) {
+    Ok(Some(r)) => match r.get("scanned") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(scanned_after_a == 0, "ws A read leaves legacy_edit_meta unscanned")
+  let raw_b = ask_threads("B", None)
+  debug_assert(
+    match raw_b { Err(readops_core::ReadError::Refused(503, m)) => m == readops_core::LEGACY_EDITS_PENDING; _ => false },
+    "ws B raw read returns 503 LEGACY_EDITS_PENDING for unindexed legacy edits",
+  )
+  let prepared_b = tvs_ids_from_str(mb_c_read_ok(db_leg, base, "threads", tvs_threads_args("B", false, None), "en"))
+  debug_assert(prepared_b.length() == 1 && prepared_b[0] == away_b, "ws B succeeds after bring_on prepares legacy edits")
+  db_leg.close()
+
+  // 3. Old sessions table without ws column is readable from another workspace (returns [])
+  let old_db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(
+    old_db.exec(
+      "CREATE TABLE threads(id INTEGER PRIMARY KEY); CREATE TABLE reads(thread INTEGER,viewer TEXT,n INTEGER); " +
+      "CREATE TABLE sessions(key TEXT PRIMARY KEY); CREATE TABLE thread_sessions(thread INTEGER,session TEXT); " +
+      "INSERT INTO threads VALUES(1); INSERT INTO sessions VALUES('a'); INSERT INTO thread_sessions VALUES(1,'a');",
+    ).is_ok(),
+    "old sessions table",
+  )
+  let old_res = mb_c_read(old_db, base, "threads", tvs_threads_args("A", false, None), "en")
+  match old_res {
+    Ok(v) => debug_assert(tvs_ids_from_str(v).length() == 0, "old table without ws returns empty for non-home workspace")
+    Err((_, msg)) => panic("old table without ws must not crash: " + msg)
+  }
+  old_db.close()
+
+  // 4. Snapshot consistency under concurrent ws update
+  let path = base + "/stillfail.db"
+  let db_s = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  let (id_a, _, _, _, _, _) = tvs_fixture(db_s)
+  debug_assert(db_s.exec("PRAGMA journal_mode=WAL; DELETE FROM thread_sessions WHERE thread <> " + id_a.to_string()).is_ok(), "isolate a")
+  let writer = match sql_db::Db::attach(path, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  let snap_ids = db_s.deferred_tx_err(
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+    fn() -> Result[Array[Int64], sql_db::SqlError] {
+      let _ = db_s.first("SELECT id FROM threads WHERE id=?1", [sql_db::int64_to_json(id_a)])?
+      let _ = writer.run("UPDATE sessions SET ws='B' WHERE key='a'", [])?
+      let asked = base_codec::json_obj([
+        ("op", base_codec::json_str("threads")),
+        ("args", tvs_threads_args("A", false, None)),
+        ("lang", base_codec::json_str("en")),
+        ("names", base_codec::json_arr([])),
+        ("processes", base_codec::json_arr([])),
+        ("clientKeys", base_codec::json_arr([])),
+      ])
+      match readops_views::thread_list_of(db_s, builders_core::ShellClient::new(), base, "/", asked) {
+        Ok(v) => Ok(tvs_ids(v))
+        Err(e) => panic("nested snapshot read: " + tvs_err_msg(e))
+      }
+    },
+  )
+  match snap_ids {
+    Ok(ids) => debug_assert(ids.length() == 1 && ids[0] == id_a, "snapshot saw pre-update ws A")
+    Err(e) => panic(e.message)
+  }
+  let after_ids = tvs_ids_from_str(mb_c_read_ok(db_s, base, "threads", tvs_threads_args("A", false, None), "en"))
+  debug_assert(after_ids.length() == 0, "after snapshot, ws A sees empty")
+  writer.close()
+  db_s.close()
+  host_native::release_shell()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(base)
+}
+
+test "parity(tell-agent-upgrade-bounded): legacy_said_step and legacy_agent_maintenance converge in bounded batches under concurrent writes" {
+  let base = "/tmp/host-sessions-tell-agent-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(base), "mkdir")
+  let path = base + "/stillfail.db"
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init")
+  debug_assert(db.exec("PRAGMA journal_mode=WAL").is_ok(), "wal")
+  debug_assert(db.run("INSERT INTO threads(surface,channel,thread_ts,created_at) VALUES('ember','CHAT','legacy-agent',1)", []).is_ok(), "open thread")
+  let tid = match db.first("SELECT id FROM threads WHERE thread_ts='legacy-agent'", []) {
+    Ok(Some(r)) => match r.get("id") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => panic("no tid") }
+    _ => panic("missing tid")
+  }
+  let seed = db.tx_err(
+    fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for n in 1..=130 {
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,?2,'message','agent','a',?3,?2,?4)",
+          [sql_db::int64_to_json(tid), base_codec::json_int(n), base_codec::json_str("msg-" + n.to_string()), base_codec::json_str("t-" + n.to_string())],
+        )?
+      }
+      Ok(())
+    },
+    fn(e : sql_db::SqlError) -> sql_db::SqlError { e },
+  )
+  debug_assert(seed.is_ok(), "seed 130 agent messages")
+
+  // Drop entries_agent_at and stage legacy_agent_meta (as on an old store with >64 rows)
+  debug_assert(db.exec("DROP INDEX IF EXISTS entries_agent_at").is_ok(), "drop entries_agent_at")
+  debug_assert(builders_legacy::has_legacy_agent(db).unwrap_or(true) == false, "no legacy_agent_meta yet")
+
+  // Install legacy_agent_meta + build tables and drive bounded agent_maintenance while concurrent writes land
+  let writer = match sql_db::Db::attach(path, wait_ms=500) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(
+    db.exec(
+      "CREATE TABLE legacy_agent_meta(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,scanned INTEGER NOT NULL,cursor_thread INTEGER,cursor_n INTEGER,end_thread INTEGER,end_n INTEGER) WITHOUT ROWID; " +
+      "INSERT INTO legacy_agent_meta VALUES(1,1,0,NULL,NULL," + tid.to_string() + ",130); " +
+      "CREATE TABLE legacy_agent_build(thread INTEGER NOT NULL,at INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,at,n)) WITHOUT ROWID; " +
+      "CREATE TABLE legacy_agent_dirty(thread INTEGER NOT NULL,n INTEGER NOT NULL,old_at INTEGER,PRIMARY KEY(thread,n)) WITHOUT ROWID; " +
+      "CREATE TABLE legacy_agent_times(thread INTEGER NOT NULL,at INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(thread,at,n)) WITHOUT ROWID; " +
+      "CREATE INDEX legacy_agent_times_by_key ON legacy_agent_times(thread,n,at);",
+    ).is_ok(),
+    "seed legacy_agent_meta",
+  )
+  debug_assert(builders_legacy::has_legacy_agent(db).unwrap_or(false), "has_legacy_agent true")
+  // Concurrent write from second connection while agent_maintenance steps (and dirty entry recorded for n=90)
+  debug_assert(writer.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,ts) VALUES(?1,131,'message','agent','a','during',20,'new')", [sql_db::int64_to_json(tid)]).is_ok(), "concurrent insert")
+  debug_assert(writer.run("UPDATE entries SET at=250 WHERE thread=?1 AND n=90", [sql_db::int64_to_json(tid)]).is_ok(), "concurrent update")
+  debug_assert(writer.run("INSERT OR REPLACE INTO legacy_agent_dirty(thread,n,old_at) VALUES(?1,90,90)", [sql_db::int64_to_json(tid)]).is_ok(), "mark dirty")
+  let mut steps = 0
+  let mut done = false
+  while steps < 50 {
+    steps = steps + 1
+    match builders_legacy::agent_maintenance(db) {
+      Ok(true) => { done = true; break }
+      Ok(false) => ()
+      Err(builders_core::StepError::Sql(e)) => panic("agent_maintenance sql: " + e.message)
+      Err(builders_core::StepError::App(m)) => panic("agent_maintenance app: " + m)
+      Err(builders_core::StepError::Fallback) => panic("agent_maintenance fallback")
+    }
+  }
+  debug_assert(done && steps >= 2, "agent_maintenance converged in >=2 bounded steps, steps=" + steps.to_string())
+  let built_count = match db.first("SELECT COUNT(*) AS n FROM legacy_agent_build WHERE thread=?1", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => match r.get("n") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+    _ => 0
+  }
+  debug_assert(built_count >= 130, "legacy_agent_build populated >=130 rows, got " + built_count.to_string())
+  let dirty_left = match db.first("SELECT COUNT(*) AS n FROM legacy_agent_dirty", []) {
+    Ok(Some(r)) => match r.get("n") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => -1 }
+    _ => -1
+  }
+  debug_assert(dirty_left == 0, "legacy_agent_dirty drained to 0")
+  writer.close()
+  db.close()
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::rmdir(base)
+}

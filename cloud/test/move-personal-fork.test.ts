@@ -26,6 +26,7 @@ test("an account export keeps personal-lock CAS state across cloud move import",
       assert.equal(response.status, 200);
       return await response.json() as { directory: Record<string, unknown>; accounts: Record<string, Record<string, unknown>> };
     };
+    await h.setMoving(true);
     const snapshot = await read(h);
     const exported = snapshot.accounts[tokens.subject]!;
     assert.deepEqual(exported["personal-lock"], [g1, e1], "active chain is exported");

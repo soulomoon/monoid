@@ -71,21 +71,65 @@ pub fn ensure_log_numbers_on_open(db : sql::Sql, names : Map[String, Bool]) -> s
   sql::SqlResult::Ok(())
 }
 
-/// Creates at most one missing `log_numbers` index starting at `from` (background step after open); returns the next
-/// index position to check, or `None` once all entries have been checked or created (strictly bounded by `log_numbers().length()`).
+/// Creates or upgrades at most one deferred large-table index starting at `from` (background step after open):
+/// `LOG_NUMBERS` (`entry_n`, `letter_n`, `transcript_n`), then `entry_person`, `said_station_at`, `said_at`, and
+/// `slack_said_at`. Returns the next slot to check, or `None` once all slots are checked/done.
 pub fn ensure_log_number_step(db : sql::Sql, from : Int) -> Option[Int] {
   let made = log_numbers()
+  let total = made.length() + 4
   let mut i = if from < 0 { 0 } else { from }
-  while i < made.length() {
-    let (name, stmt) = made[i]
-    let exists = match db.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", params=[base_codec::json_str(name)]) {
-      sql::SqlResult::Ok(rows) => rows.length() > 0
-      sql::SqlResult::Err(_) => return None
-    }
-    if !exists {
-      return match db.exec(stmt) {
-        sql::SqlResult::Ok(_) => if i + 1 < made.length() { Some(i + 1) } else { None }
-        sql::SqlResult::Err(_) => None
+  while i < total {
+    if i < made.length() {
+      let (name, stmt) = made[i]
+      let exists = match db.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", params=[base_codec::json_str(name)]) {
+        sql::SqlResult::Ok(rows) => rows.length() > 0
+        sql::SqlResult::Err(_) => return None
+      }
+      if !exists {
+        return match db.exec(stmt) {
+          sql::SqlResult::Ok(_) => Some(i + 1)
+          sql::SqlResult::Err(_) => None
+        }
+      }
+    } else if i == made.length() {
+      let has_entry = match db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry'") {
+        sql::SqlResult::Ok(rows) => rows.length() > 0
+        sql::SqlResult::Err(_) => false
+      }
+      let needs = if has_entry {
+        match db.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'entry_person'") {
+          sql::SqlResult::Ok(rows) => rows.length() == 0 || !sql_entry_person_current(sql::col_text(rows[0], 0))
+          sql::SqlResult::Err(_) => false
+        }
+      } else {
+        false
+      }
+      if needs {
+        upgrade_entry_person(db)
+        return Some(i + 1)
+      }
+    } else if i == made.length() + 1 {
+      let has_said = match db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'said'") {
+        sql::SqlResult::Ok(rows) => rows.length() > 0
+        sql::SqlResult::Err(_) => false
+      }
+      if has_said && !ss_has_index(db, "said_station_at") {
+        let _ = db.exec(sql_said_station_at_index())
+        return Some(i + 1)
+      }
+    } else if i == made.length() + 2 {
+      let has_said = match db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'said'") {
+        sql::SqlResult::Ok(rows) => rows.length() > 0
+        sql::SqlResult::Err(_) => false
+      }
+      if has_said && !ss_has_index(db, "said_at") {
+        let _ = db.exec(sql_said_at_index())
+        return Some(i + 1)
+      }
+    } else if i == made.length() + 3 {
+      if has_slack_said(db) && !ss_has_index(db, "slack_said_at") {
+        let _ = db.exec(SLACK_SAID_AT_DDL)
+        return Some(i + 1)
       }
     }
     i += 1
@@ -164,22 +208,139 @@ pub fn log_put(db : sql::Sql, table : String, station : String, thread : Int, it
   sql::SqlResult::Ok(())
 }
 
-/// What people said in chat `thread` up to entry `up_to` (`peopleEntries`): the entries of their messages and of the
-/// edits put on them, found by their indexes (`entry_person`, `entry_edit`), in order.
-pub fn people_entries(db : sql::Sql, station : String, thread : Int, up_to : Int) -> sql::SqlResult[Array[(Int, String)]] {
-  let q = "SELECT n, json FROM entry INDEXED BY entry_person WHERE station = ?1 AND thread = ?2 AND n BETWEEN 1 AND ?3 AND json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person' " +
-  "UNION ALL SELECT e.n, e.json FROM entry AS e INDEXED BY entry_edit WHERE e.station = ?1 AND e.thread = ?2 AND json_extract(e.json, '$.kind') = 'edit' AND e.n BETWEEN 1 AND ?3 " +
-  "AND EXISTS (SELECT 1 FROM entry AS p WHERE p.station = ?1 AND p.thread = ?2 AND p.n = json_extract(e.json, '$.target') AND json_extract(p.json, '$.kind') = 'message' AND json_extract(p.json, '$.authorKind') = 'person') ORDER BY 1"
-  match db.all(q, params=[base_codec::json_str(station), base_codec::json_int(thread), base_codec::json_int(up_to)]) {
+/// People's `(seq, at, author)` metadata in chat `thread` up to entry `up_to`, read solely from covering index
+/// `entry_person` (`peopleOutline`, zero `entry` table reads, zero `JSON.parse`, zero edits).
+pub fn people_outline(db : sql::Sql, station : String, thread : Int, up_to : Int) -> sql::SqlResult[Array[(Int, Option[Double], String)]] {
+  if up_to <= 0 {
+    return sql::SqlResult::Ok([])
+  }
+  let q = "SELECT n, json_extract(json, '$.at'), json_extract(json, '$.author'), json_extract(json, '$.fromBot') FROM entry INDEXED BY entry_person WHERE station = ?1 AND thread = ?2 AND n BETWEEN 1 AND ?3 AND json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person' ORDER BY n"
+  let q_params = [base_codec::json_str(station), base_codec::json_int(thread), base_codec::json_int(up_to)]
+  let first = match db.all(q, params=q_params) {
+    sql::SqlResult::Err(e) if e.message.contains("no such index") =>
+    db.all("SELECT n, json_extract(json, '$.at'), json_extract(json, '$.author'), json_extract(json, '$.fromBot') FROM entry WHERE station = ?1 AND thread = ?2 AND n BETWEEN 1 AND ?3 AND json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.authorKind') = 'person' ORDER BY n", params=q_params)
+    other => other
+  }
+  match first {
     sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
     sql::SqlResult::Ok(rows) => {
-      let out : Array[(Int, String)] = []
+      let out : Array[(Int, Option[Double], String)] = []
       for r in rows {
-        out.push((sql::col_int(r, 0), sql::col_text(r, 1)))
+        if r.length() > 3 {
+          match r[3] {
+            base_codec::Json::Bool(true) => continue
+            base_codec::Json::Num(n, _) if n != 0.0 => continue
+            _ => ()
+          }
+        }
+        let seq = sql::col_int(r, 0)
+        let at = if r.length() > 1 {
+          match r[1] {
+            base_codec::Json::Num(n, _) =>
+            if n >= 0.0 && n == n.floor() && n <= 9007199254740991.0 {
+              Some(n)
+            } else {
+              None
+            }
+            _ => None
+          }
+        } else {
+          None
+        }
+        let author = sql::col_text(r, 2)
+        out.push((seq, at, author))
       }
       sql::SqlResult::Ok(out)
     }
   }
+}
+
+/// Targeted person messages and their edits for a bounded list of `seqs` up to entry `up_to` (`peopleEntriesOf`):
+/// fetches only the requested seqs by PK and only edits targeting those seqs via `entry_edit` (no temp B-tree).
+pub fn people_entries_of(db : sql::Sql, station : String, thread : Int, up_to : Int, seqs : Array[Int]) -> sql::SqlResult[Array[(Int, String)]] {
+  if up_to <= 0 || seqs.length() == 0 {
+    return sql::SqlResult::Ok([])
+  }
+  let unique : Array[Int] = []
+  let seen : Map[Int, Bool] = Map::new()
+  for s in seqs {
+    if s >= 1 && s <= up_to && seen.get(s).is_none() {
+      seen.set(s, true)
+      unique.push(s)
+    }
+  }
+  if unique.length() == 0 {
+    return sql::SqlResult::Ok([])
+  }
+  let chunk = 400
+  let out : Array[(Int, String)] = []
+  let person_seqs : Array[Int] = []
+  let msg_q = "SELECT e.n, e.json FROM json_each(?1) AS k CROSS JOIN entry AS e WHERE e.station = ?2 AND e.thread = ?3 AND e.n = k.value AND e.n BETWEEN 1 AND ?4 AND json_extract(e.json, '$.kind') = 'message' AND json_extract(e.json, '$.authorKind') = 'person' AND coalesce(json_extract(e.json, '$.fromBot'), 0) != 1"
+  let mut i = 0
+  while i < unique.length() {
+    let end = if i + chunk < unique.length() { i + chunk } else { unique.length() }
+    let arr : Array[base_codec::Json] = []
+    for j in i..<end {
+      arr.push(base_codec::json_int(unique[j]))
+    }
+    match db.all(msg_q, params=[
+      base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(arr))),
+      base_codec::json_str(station),
+      base_codec::json_int(thread),
+      base_codec::json_int(up_to),
+    ]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => {
+        for r in rows {
+          let n = sql::col_int(r, 0)
+          out.push((n, sql::col_text(r, 1)))
+          person_seqs.push(n)
+        }
+      }
+    }
+    i = end
+  }
+  if person_seqs.length() == 0 {
+    return sql::SqlResult::Ok(out)
+  }
+  let edit_q = "SELECT e.n, e.json FROM json_each(?1) AS k CROSS JOIN entry AS e INDEXED BY entry_edit WHERE e.station = ?2 AND e.thread = ?3 AND json_extract(e.json, '$.kind') = 'edit' AND json_extract(e.json, '$.target') = k.value AND e.n BETWEEN 1 AND ?4"
+  let seen_edit : Map[Int, Bool] = Map::new()
+  let mut k = 0
+  while k < person_seqs.length() {
+    let end = if k + chunk < person_seqs.length() { k + chunk } else { person_seqs.length() }
+    let arr : Array[base_codec::Json] = []
+    for j in k..<end {
+      arr.push(base_codec::json_int(person_seqs[j]))
+    }
+    match db.all(edit_q, params=[
+      base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(arr))),
+      base_codec::json_str(station),
+      base_codec::json_int(thread),
+      base_codec::json_int(up_to),
+    ]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => {
+        for r in rows {
+          let n = sql::col_int(r, 0)
+          if seen_edit.get(n).is_none() {
+            seen_edit.set(n, true)
+            out.push((n, sql::col_text(r, 1)))
+          }
+        }
+      }
+    }
+    k = end
+  }
+  for s_i in 1..<out.length() {
+    let v = out[s_i]
+    let mut s_j = s_i - 1
+    while s_j >= 0 && out[s_j].0 > v.0 {
+      out[s_j + 1] = out[s_j]
+      s_j -= 1
+    }
+    out[s_j + 1] = v
+  }
+  sql::SqlResult::Ok(out)
 }
 
 /// `like`'s pattern of a word: its `%`, `_` and `\` escaped, within `%…%`.
@@ -197,61 +358,348 @@ fn held_like(w : String) -> String {
   sb.to_string()
 }
 
+enum HeldTermKind {
+  ExactAscii
+  CaseInvariant
+  AsciiIK
+  UnicodeCased
+}
+
+/// Classifies a lowercased search term for SQLite prefiltering vs. Unicode post-filtering.
+/// Only `U+0130` (`İ`) and `U+212A` (`K`) lowercase to contain an ASCII character (`i`, `k`);
+/// CJK Unified Ideographs, Hiragana/Katakana and Hangul have no Unicode case mappings in either direction.
+fn held_term_kind(w : String) -> HeldTermKind {
+  let raw = w.to_bytes()
+  let n = raw.length()
+  let mut has_non_ascii = false
+  let mut has_ascii_letter = false
+  let mut has_ik = false
+  let mut all_cjk_non_ascii = true
+  let mut i = 0
+  while i < n {
+    let b0 = raw[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      if (b0 >= 0x41 && b0 <= 0x5A) || (b0 >= 0x61 && b0 <= 0x7A) {
+        has_ascii_letter = true
+        let lo = b0 | 0x20
+        if lo == 0x69 || lo == 0x6B {
+          has_ik = true
+        }
+      }
+      i += 1
+    } else {
+      has_non_ascii = true
+      let mut cp = 0
+      let mut step = 1
+      if b0 >= 0xF0 && i + 3 < n {
+        cp = ((b0 & 0x07) << 18) | ((raw[i + 1].to_int() & 0x3F) << 12) | ((raw[i + 2].to_int() & 0x3F) << 6) | (raw[i + 3].to_int() & 0x3F)
+        step = 4
+      } else if b0 >= 0xE0 && i + 2 < n {
+        cp = ((b0 & 0x0F) << 12) | ((raw[i + 1].to_int() & 0x3F) << 6) | (raw[i + 2].to_int() & 0x3F)
+        step = 3
+      } else if b0 >= 0xC0 && i + 1 < n {
+        cp = ((b0 & 0x1F) << 6) | (raw[i + 1].to_int() & 0x3F)
+        step = 2
+      }
+      let cjk = (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF)
+      if !cjk {
+        all_cjk_non_ascii = false
+      }
+      i += step
+    }
+  }
+  if !has_non_ascii {
+    if has_ik { HeldTermKind::AsciiIK } else { HeldTermKind::ExactAscii }
+  } else if !has_ascii_letter && all_cjk_non_ascii {
+    HeldTermKind::CaseInvariant
+  } else {
+    HeldTermKind::UnicodeCased
+  }
+}
+
+/// True when any term in `terms` requires Unicode `js_lower` post-filtering beyond SQLite's ASCII `lower`/`LIKE`.
+pub fn search_terms_need_unicode_filter(terms : Array[String]) -> Bool {
+  for w in terms {
+    match held_term_kind(w) {
+      HeldTermKind::AsciiIK | HeldTermKind::UnicodeCased => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn held_has_ascii_char(w : String, ch : Int) -> Bool {
+  let b = w.to_bytes()
+  for i in 0..<b.length() {
+    if ((b[i].to_int() & 0xFF) | 0x20) == ch {
+      return true
+    }
+  }
+  false
+}
+
+/// Extracts maximal contiguous ASCII substrings of `w` containing neither `i` nor `k`.
+fn held_exact_ascii_runs(w : String) -> Array[String] {
+  let runs : Array[String] = []
+  let raw = w.to_bytes()
+  let mut cur = StringBuilder::new()
+  let mut cur_len = 0
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int() & 0xFF
+    let lo = b | 0x20
+    if b < 0x80 && lo != 0x69 && lo != 0x6B {
+      cur.write_byte(b as Byte)
+      cur_len += 1
+    } else if cur_len > 0 {
+      runs.push(cur.to_string())
+      cur = StringBuilder::new()
+      cur_len = 0
+    }
+  }
+  if cur_len > 0 {
+    runs.push(cur.to_string())
+  }
+  runs
+}
+
+/// Appends SQL `WHERE` prefilter clauses for `terms` onto `sb` / `params`, returning true if `post_filter` is needed.
+fn held_append_term_filters(
+  sb : StringBuilder,
+  params : Array[base_codec::Json],
+  terms : Array[String],
+  has_post_filter : Bool,
+  char_groups : Array[Array[String]],
+) -> Bool {
+  let mut needs_post = false
+  let mut needs_non_ascii = false
+  let seen_runs : Map[String, Bool] = Map::new()
+  for w in terms {
+    if !has_post_filter {
+      sb.write_string(" AND s.text LIKE ? ESCAPE '\\'")
+      params.push(base_codec::json_str(held_like(w)))
+    } else {
+      match held_term_kind(w) {
+        HeldTermKind::ExactAscii => {
+          sb.write_string(" AND s.text LIKE ? ESCAPE '\\'")
+          params.push(base_codec::json_str(held_like(w)))
+        }
+        HeldTermKind::CaseInvariant => {
+          sb.write_string(" AND instr(s.text, ?) > 0")
+          params.push(base_codec::json_str(w))
+        }
+        HeldTermKind::AsciiIK => {
+          needs_post = true
+          sb.write_string(" AND (s.text LIKE ? ESCAPE '\\'")
+          params.push(base_codec::json_str(held_like(w)))
+          if held_has_ascii_char(w, 0x6B) {
+            sb.write_string(" OR instr(s.text, char(8490)) > 0")
+          }
+          if held_has_ascii_char(w, 0x69) {
+            sb.write_string(" OR instr(s.text, char(304)) > 0")
+          }
+          sb.write_string(")")
+          for run in held_exact_ascii_runs(w) {
+            if run.length() >= 2 && seen_runs.get(run).is_none() {
+              seen_runs.set(run, true)
+              sb.write_string(" AND s.text LIKE ? ESCAPE '\\'")
+              params.push(base_codec::json_str(held_like(run)))
+            }
+          }
+        }
+        HeldTermKind::UnicodeCased => {
+          needs_post = true
+          needs_non_ascii = true
+          for run in held_exact_ascii_runs(w) {
+            if seen_runs.get(run).is_none() {
+              seen_runs.set(run, true)
+              sb.write_string(" AND s.text LIKE ? ESCAPE '\\'")
+              params.push(base_codec::json_str(held_like(run)))
+            }
+          }
+        }
+      }
+    }
+  }
+  if needs_non_ascii {
+    for grp in char_groups {
+      if grp.length() == 0 { continue }
+      sb.write_string(" AND (")
+      for j in 0..<grp.length() {
+        if j > 0 { sb.write_string(" OR ") }
+        sb.write_string("instr(s.text, ?) > 0")
+        params.push(base_codec::json_str(grp[j]))
+      }
+      sb.write_string(")")
+    }
+    sb.write_string(" AND length(CAST(s.text AS BLOB)) > length(s.text)")
+  }
+  needs_post
+}
+
 /// The messages of one thread whose latest text has every one of `terms` (case aside), oldest first
-/// (`findInThread`): each one's seq and text. None for no terms.
-pub fn find_in_thread(db : sql::Sql, station : String, thread : Int, terms : Array[String]) -> sql::SqlResult[Array[(Int, String)]] {
+/// (`findInThread`): each one's seq and text. None for no terms. Terms requiring Unicode case folding
+/// are prefiltered in SQL (exact ASCII runs + Unicode preimage char groups) and verified via `post_filter`.
+pub fn find_in_thread(
+  db : sql::Sql,
+  station : String,
+  thread : Int,
+  terms : Array[String],
+  post_filter : Option[(String) -> Bool] = None,
+  char_groups : Array[Array[String]] = [],
+) -> sql::SqlResult[Array[(Int, String)]] {
   if terms.length() == 0 {
     return sql::SqlResult::Ok([])
   }
   let sb = StringBuilder::new()
   sb.write_string("SELECT s.seq, s.text FROM said s WHERE s.station = ? AND s.thread = ?")
-  let params : Array[base_codec::Json] = [base_codec::json_str(station), base_codec::json_int(thread)]
-  for w in terms {
-    sb.write_string(" AND s.text LIKE ? ESCAPE '\\'")
-    params.push(base_codec::json_str(held_like(w)))
-  }
-  sb.write_string(" ORDER BY s.seq")
-  match db.all(sb.to_string(), params=params) {
-    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(rows) => {
-      let out : Array[(Int, String)] = []
-      for r in rows {
-        out.push((sql::col_int(r, 0), sql::col_text(r, 1)))
+  let base_params : Array[base_codec::Json] = [base_codec::json_str(station), base_codec::json_int(thread)]
+  let needs_post = held_append_term_filters(sb, base_params, terms, post_filter.is_some(), char_groups)
+  let base_sql = sb.to_string()
+  if !needs_post {
+    return match db.all(base_sql + " ORDER BY s.seq", params=base_params) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => {
+        let out : Array[(Int, String)] = []
+        for r in rows {
+          out.push((sql::col_int(r, 0), sql::col_text(r, 1)))
+        }
+        sql::SqlResult::Ok(out)
       }
-      sql::SqlResult::Ok(out)
     }
   }
+  let batch = 256
+  let first_q = base_sql + " ORDER BY s.seq LIMIT ?"
+  let next_q = base_sql + " AND s.seq > ? ORDER BY s.seq LIMIT ?"
+  let out : Array[(Int, String)] = []
+  let mut cursor_seq : Option[Int] = None
+  while true {
+    let params : Array[base_codec::Json] = []
+    for bp in base_params { params.push(bp) }
+    let q = match cursor_seq {
+      Some(cs) => {
+        params.push(base_codec::json_int(cs))
+        params.push(base_codec::json_int(batch))
+        next_q
+      }
+      None => {
+        params.push(base_codec::json_int(batch))
+        first_q
+      }
+    }
+    match db.all(q, params=params) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => {
+        for r in rows {
+          let text = sql::col_text(r, 1)
+          let ok = match post_filter {
+            Some(f) => f(text)
+            None => true
+          }
+          if ok {
+            out.push((sql::col_int(r, 0), text))
+          }
+        }
+        if rows.length() < batch {
+          break
+        }
+        cursor_seq = Some(sql::col_int(rows[rows.length() - 1], 0))
+      }
+    }
+  }
+  sql::SqlResult::Ok(out)
 }
 
 /// The latest message in each of `targets` whose latest text has every one of `terms` (`findSaidInThreads`), by
-/// `station \u{1} thread`: its seq, time and text.
-pub fn find_said_in_threads(db : sql::Sql, targets : Array[(String, Int)], terms : Array[String]) -> Map[String, (Int, Option[Int64], String)] {
+/// `station \u{1} thread`: its seq, time and text. Terms requiring Unicode case folding are scanned in bounded
+/// keyset pages (`s.seq < ? LIMIT ?`) and verified via `post_filter`.
+pub fn find_said_in_threads(
+  db : sql::Sql,
+  targets : Array[(String, Int)],
+  terms : Array[String],
+  post_filter : Option[(String) -> Bool] = None,
+  char_groups : Array[Array[String]] = [],
+) -> Map[String, (Int, Option[Int64], String)] {
   let out : Map[String, (Int, Option[Int64], String)] = Map::new()
   if targets.length() == 0 || terms.length() == 0 {
     return out
   }
-  let sb = StringBuilder::new()
-  sb.write_string("SELECT s.seq, s.at, s.text FROM said s WHERE s.station = ? AND s.thread = ?")
-  for _t in terms {
-    sb.write_string(" AND s.text LIKE ? ESCAPE '\\'")
+  let base_sb = StringBuilder::new()
+  base_sb.write_string("SELECT s.seq, s.at, s.text FROM said s WHERE s.station = ? AND s.thread = ?")
+  let term_params : Array[base_codec::Json] = []
+  let needs_post = held_append_term_filters(base_sb, term_params, terms, post_filter.is_some(), char_groups)
+  let base_sql = base_sb.to_string()
+  if !needs_post {
+    let q = base_sql + " ORDER BY s.seq DESC LIMIT 1"
+    for t in targets {
+      let (station, thread) = t
+      let key = station + "\u{1}" + thread.to_string()
+      if out.get(key).is_some() {
+        continue
+      }
+      let params : Array[base_codec::Json] = [base_codec::json_str(station), base_codec::json_int(thread)]
+      for tp in term_params {
+        params.push(tp)
+      }
+      match db.all(q, params=params) {
+        sql::SqlResult::Ok(rows) if rows.length() > 0 => {
+          let r = rows[0]
+          out.set(key, (sql::col_int(r, 0), sql::col_opt_int64(r, 1), sql::col_text(r, 2)))
+        }
+        _ => ()
+      }
+    }
+    return out
   }
-  sb.write_string(" ORDER BY s.seq DESC LIMIT 1")
-  let q = sb.to_string()
+  let first_q = base_sql + " ORDER BY s.seq DESC LIMIT ?"
+  let next_q = base_sql + " AND s.seq < ? ORDER BY s.seq DESC LIMIT ?"
   for t in targets {
     let (station, thread) = t
     let key = station + "\u{1}" + thread.to_string()
     if out.get(key).is_some() {
       continue
     }
-    let params : Array[base_codec::Json] = [base_codec::json_str(station), base_codec::json_int(thread)]
-    for w in terms {
-      params.push(base_codec::json_str(held_like(w)))
-    }
-    match db.all(q, params=params) {
-      sql::SqlResult::Ok(rows) => if rows.length() > 0 {
-        out.set(key, (sql::col_int(rows[0], 0), sql::col_opt_int64(rows[0], 1), sql::col_text(rows[0], 2)))
+    let mut page_size = 16
+    let mut cursor_seq : Option[Int] = None
+    while true {
+      let params : Array[base_codec::Json] = [base_codec::json_str(station), base_codec::json_int(thread)]
+      for tp in term_params {
+        params.push(tp)
       }
-      sql::SqlResult::Err(_) => ()
+      let q = match cursor_seq {
+        Some(cs) => {
+          params.push(base_codec::json_int(cs))
+          params.push(base_codec::json_int(page_size))
+          next_q
+        }
+        None => {
+          params.push(base_codec::json_int(page_size))
+          first_q
+        }
+      }
+      match db.all(q, params=params) {
+        sql::SqlResult::Ok(rows) => {
+          let mut matched = false
+          for r in rows {
+            let text = sql::col_text(r, 2)
+            let ok = match post_filter {
+              Some(f) => f(text)
+              None => true
+            }
+            if ok {
+              out.set(key, (sql::col_int(r, 0), sql::col_opt_int64(r, 1), text))
+              matched = true
+              break
+            }
+          }
+          if matched || rows.length() < page_size {
+            break
+          }
+          cursor_seq = Some(sql::col_int(rows[rows.length() - 1], 0))
+          let next_page = page_size * 4
+          page_size = if next_page > 256 { 256 } else { next_page }
+        }
+        sql::SqlResult::Err(_) => break
+      }
     }
   }
   out
@@ -260,4 +708,13 @@ pub fn find_said_in_threads(db : sql::Sql, targets : Array[(String, Int)], terms
 /// A thread's summary written anew as it is (its other columns as they were).
 pub fn put_thread_json(db : sql::Sql, station : String, thread : Int, json : String) -> sql::SqlResult[Int] {
   db.run("UPDATE thread SET json = ? WHERE station = ? AND id = ?", params=[base_codec::json_str(json), base_codec::json_str(station), base_codec::json_int(thread)])
+}
+
+/// The number of a held message whose timestamp a quote names (`logs.ts` `messageAt`).
+pub fn message_at(db : sql::Sql, station : String, thread : Int, ts : String) -> Option[Int] {
+  let params = [base_codec::json_str(station), base_codec::json_int(thread), base_codec::json_str(ts)]
+  match db.all("SELECT n FROM entry WHERE station = ? AND thread = ? AND json_extract(json, '$.kind') = 'message' AND json_extract(json, '$.ts') = ? ORDER BY n LIMIT 1", params=params) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => Some(sql::col_int(rows[0], 0))
+    _ => None
+  }
 }

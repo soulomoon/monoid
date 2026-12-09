@@ -424,7 +424,7 @@ test "share_records presets goneKept stars drafts and progress" {
   }
 
   // Progress validation.
-  match validate_progress(ProgressPrefs::{ minutes: 3, strength: "require", rev: 1L, at: 100.to_int64() }) {
+  match validate_progress(ProgressPrefs::{ minutes: 3, strength: "require", during_turn: false, rev: 1L, at: 100.to_int64() }) {
     Ok(_) => assert(false)
     Err(_) => assert(true)
   }
@@ -1225,10 +1225,13 @@ test "head_to_bytes nothing_held and newer_progress" {
   let h = make_head("lz0abc12-deadbeef", 10L, 1000L, [], files, None, false)
   let raw = head_to_bytes(h)
   assert(raw.length() > 0)
-  let p1 = ProgressPrefs::{ minutes: 5, strength: "remind", rev: 1L, at: 100L }
-  let p2 = ProgressPrefs::{ minutes: 10, strength: "require", rev: 2L, at: 200L }
+  let p1 = ProgressPrefs::{ minutes: 5, strength: "remind", during_turn: false, rev: 1L, at: 100L }
+  let p2 = ProgressPrefs::{ minutes: 10, strength: "require", during_turn: false, rev: 2L, at: 200L }
   let best = newer_progress(p1, p2)
   assert(best.rev == 2L && best.minutes == 10)
+  // Same rev/at: during_turn=true wins over during_turn=false (protects against older stations stripping the field).
+  let p_on = ProgressPrefs::{ minutes: 10, strength: "require", during_turn: true, rev: 2L, at: 200L }
+  assert(newer_progress(p2, p_on).during_turn && newer_progress(p_on, p2).during_turn)
 }
 
 test "copies restore sha256 verification rejects tampered batch, single file, transcript, and S3 stream" {
@@ -1802,4 +1805,301 @@ pub fn carry_presets_for_asker(
     }
   }
   CarryPresetsResult::{ kept: after, records: records, refused: refused, changed: changed }
+}
+
+test "s3 multipart upload succeeds above threshold and aborts on part or complete failure" {
+  let target = NormalizedS3Target::{
+    id: "mp",
+    name: "mp",
+    endpoint: "http://127.0.0.1:9000",
+    region: "auto",
+    bucket: "bkt",
+    prefix: "p",
+    force_path_style: true,
+    access_key_id: "ak",
+    secret_access_key: "sk",
+    encryption_key: "0000000000000000000000000000000000000000000000000000000000000000",
+    include_transcripts: true,
+  }
+  let mut next_id = 0
+  let mut fail_part = 0
+  let mut fail_complete = false
+  let mut single_puts = 0
+  let completed : Array[String] = []
+  let aborted : Array[String] = []
+  let parts_store : Map[String, Array[Bytes]] = Map::new()
+  let mut reassembled = Bytes::new(0)
+
+  let client = S3Client::new(
+    target,
+    fn() -> Int64 { 1700000000000L },
+    fn(m : String, u : String, _hs : Map[String, String], b : Bytes) -> Result[S3HttpResponse, String] {
+      if m == "POST" && u.contains("uploads=") {
+        next_id = next_id + 1
+        let uid = "up-" + next_id.to_string()
+        parts_store.set(uid, [])
+        let xml = "<InitiateMultipartUploadResult><UploadId>" + uid + "</UploadId></InitiateMultipartUploadResult>"
+        return Ok(S3HttpResponse::{ status: 200, headers: Map::new(), body: xml.to_bytes() })
+      }
+      if m == "PUT" && u.contains("partNumber=") && u.contains("uploadId=") {
+        let pn_idx = u.index_of("partNumber=")
+        let amp_idx = u.index_of("&uploadId=")
+        let pn_str = u.slice(pn_idx + 11, amp_idx)
+        let uid = u.slice(amp_idx + 10, u.length())
+        if fail_part > 0 && pn_str == fail_part.to_string() {
+          return Ok(S3HttpResponse::{ status: 500, headers: Map::new(), body: "<Error><Message>injected part failure</Message></Error>".to_bytes() })
+        }
+        match parts_store.get(uid) {
+          Some(arr) => {
+            arr.push(b)
+            parts_store.set(uid, arr)
+          }
+          None => ()
+        }
+        let rh : Map[String, String] = Map::new()
+        rh.set("ETag", "\"etag-" + pn_str + "\"")
+        return Ok(S3HttpResponse::{ status: 200, headers: rh, body: Bytes::new(0) })
+      }
+      if m == "POST" && u.contains("uploadId=") {
+        let uid = u.slice(u.index_of("uploadId=") + 9, u.length())
+        if fail_complete {
+          return Ok(S3HttpResponse::{ status: 500, headers: Map::new(), body: "<Error><Message>complete failed</Message></Error>".to_bytes() })
+        }
+        let xml = b.to_string()
+        let pnums = extract_all_xml_tags(xml, "PartNumber")
+        let etags = extract_all_xml_tags(xml, "ETag")
+        debug_assert(pnums.length() == 5 && etags.length() == 5, "5 parts in CompleteMultipartUpload")
+        debug_assert(etags[0] == "\"etag-1\"" && etags[4] == "\"etag-5\"", "ETags preserved verbatim")
+        let arr = parts_store.get(uid).unwrap_or([])
+        let mut total = 0
+        for i in 0..<arr.length() { total = total + arr[i].length() }
+        let out = Bytes::new(total)
+        let mut pos = 0
+        for i in 0..<arr.length() {
+          for j in 0..<arr[i].length() {
+            out[pos] = arr[i][j]
+            pos = pos + 1
+          }
+        }
+        reassembled = out
+        completed.push(uid)
+        return Ok(S3HttpResponse::{ status: 200, headers: Map::new(), body: "<CompleteMultipartUploadResult/>".to_bytes() })
+      }
+      if m == "DELETE" && u.contains("uploadId=") {
+        let uid = u.slice(u.index_of("uploadId=") + 9, u.length())
+        aborted.push(uid)
+        parts_store.remove(uid)
+        return Ok(S3HttpResponse::{ status: 204, headers: Map::new(), body: Bytes::new(0) })
+      }
+      if m == "PUT" {
+        single_puts = single_puts + 1
+        return Ok(S3HttpResponse::{ status: 200, headers: Map::new(), body: Bytes::new(0) })
+      }
+      Err("unexpected request: " + m + " " + u)
+    },
+    multipart_threshold=1024,
+    multipart_part_size=512,
+  )
+
+  // Below threshold: single PUT.
+  let small = Bytes::new(512)
+  debug_assert(client.object_request("PUT", "p/small.bin", Map::new(), small).is_ok(), "small single PUT ok")
+  debug_assert(single_puts == 1 && completed.length() == 0, "small object uses single PUT")
+
+  // Above threshold: 2300 bytes -> 5 parts (512*4 + 252), completes cleanly.
+  let big = Bytes::new(2300)
+  for i in 0..<2300 { big[i] = ((i * 17 + 3) & 0xFF).to_byte() }
+  debug_assert(client.object_request("PUT", "p/big.bin", Map::new(), big).is_ok(), "multipart PUT ok")
+  debug_assert(completed.length() == 1 && aborted.length() == 0, "1 completed, 0 aborted")
+  debug_assert(reassembled.length() == 2300 && reassembled[0] == big[0] && reassembled[2299] == big[2299], "reassembled bytes match")
+
+  // Part 2 fails -> AbortMultipartUpload MUST be sent.
+  fail_part = 2
+  match client.object_request("PUT", "p/fail-part.bin", Map::new(), big) {
+    Err(S3ErrorKind::HttpError(500, _)) => ()
+    _ => panic("expected HttpError(500) on part failure")
+  }
+  debug_assert(aborted.length() == 1 && aborted[0] == "up-2", "AbortMultipartUpload sent on part failure")
+  fail_part = 0
+
+  // CompleteMultipartUpload fails -> AbortMultipartUpload MUST be sent.
+  fail_complete = true
+  match client.object_request("PUT", "p/fail-complete.bin", Map::new(), big) {
+    Err(S3ErrorKind::HttpError(500, _)) => ()
+    _ => panic("expected HttpError(500) on complete failure")
+  }
+  debug_assert(aborted.length() == 2 && aborted[1] == "up-3", "AbortMultipartUpload sent on complete failure")
+  fail_complete = false
+
+  // Caller transport cancelled mid-multipart (after part 1) -> `abort_send` still delivers AbortMultipartUpload!
+  let mut cancelled = false
+  let cancel_aborted : Array[String] = []
+  let cancel_client = S3Client::new(
+    target,
+    fn() -> Int64 { 1700000000000L },
+    fn(m : String, u : String, _hs : Map[String, String], _b : Bytes) -> Result[S3HttpResponse, String] {
+      if cancelled { return Err("S3 request cancelled") }
+      if m == "POST" && u.contains("uploads=") {
+        return Ok(S3HttpResponse::{ status: 200, headers: Map::new(), body: "<InitiateMultipartUploadResult><UploadId>up-cancel</UploadId></InitiateMultipartUploadResult>".to_bytes() })
+      }
+      if m == "PUT" && u.contains("partNumber=1") {
+        cancelled = true
+        let rh : Map[String, String] = Map::new()
+        rh.set("ETag", "\"etag-1\"")
+        return Ok(S3HttpResponse::{ status: 200, headers: rh, body: Bytes::new(0) })
+      }
+      Err("unexpected request after cancel")
+    },
+    multipart_threshold=1024,
+    multipart_part_size=512,
+    abort_send=Some(fn(m : String, u : String, _hs : Map[String, String], _b : Bytes) -> Result[S3HttpResponse, String] {
+      debug_assert(m == "DELETE" && u.contains("uploadId=up-cancel"), "abort_send receives AbortMultipartUpload DELETE")
+      cancel_aborted.push("up-cancel")
+      Ok(S3HttpResponse::{ status: 204, headers: Map::new(), body: Bytes::new(0) })
+    }),
+  )
+  match cancel_client.object_request("PUT", "p/cancel.bin", Map::new(), big) {
+    Err(S3ErrorKind::Offline) => ()
+    _ => panic("expected Offline when transport cancelled mid-multipart")
+  }
+  debug_assert(cancel_aborted.length() == 1 && cancel_aborted[0] == "up-cancel", "cancelled multipart still issues AbortMultipartUpload via abort_send")
+}
+
+test "s3 pace enforces per-64KiB slice waits, LEDBAT RTT backoff, and cancel abort" {
+  let target = NormalizedS3Target::{
+    id: "pc",
+    name: "pc",
+    endpoint: "http://127.0.0.1:9000",
+    region: "auto",
+    bucket: "bkt",
+    prefix: "p",
+    force_path_style: true,
+    access_key_id: "ak",
+    secret_access_key: "sk",
+    encryption_key: "0000000000000000000000000000000000000000000000000000000000000000",
+    include_transcripts: true,
+  }
+  let body_len = pace_slice * 5 + 7
+  let payload = Bytes::new(body_len)
+  for i in 0..<body_len { payload[i] = 7.to_byte() }
+
+  // 1. Exact Node replica-pace.test.ts:150-165 vector: 6 slices at 1_000_000 B/s with now=0 -> 3 waits.
+  let waits : Array[Double] = []
+  let mut sent_len = -1
+  let mut sent_cl = ""
+  let mut sent_te = false
+  let pace = Pace::new()
+  let client = S3Client::new(
+    target,
+    fn() -> Int64 { 0L },
+    fn(_m : String, _u : String, hs : Map[String, String], b : Bytes) -> Result[S3HttpResponse, String] {
+      sent_len = b.length()
+      sent_cl = hs.get("content-length").unwrap_or("")
+      sent_te = hs.contains("transfer-encoding")
+      Ok(S3HttpResponse::{ status: 200, headers: Map::new(), body: Bytes::new(0) })
+    },
+    pace=Some(S3Pace::{
+      take_wait: fn(n : Int, c : Double, at : Double, r : Array[RttSample]) -> Double { pace.take_wait_ms(n, c, at, r) },
+      rate: fn() -> Double { 1000000.0 },
+      now_ms: fn() -> Double { 0.0 },
+      rtts: fn() -> Array[RttSample] { [] },
+      sleep: fn(ms : Double) -> Bool {
+        waits.push(ms)
+        true
+      },
+    }),
+  )
+  debug_assert(client.object_request("PUT", "k", Map::new(), payload).is_ok(), "paced PUT ok")
+  debug_assert(sent_len == body_len && sent_cl == body_len.to_string() && !sent_te, "exact length and non-chunked")
+  debug_assert(waits.length() == 3, "exact 3 slice waits past 250ms burst")
+
+  // 2. Differential LEDBAT RTT backoff check: compare identical uploads under low RTT (0ms delay)
+  //    vs high RTT (180ms queuing delay > 60ms target) at the same 1_000_000 B/s ceiling.
+  let run_with_rtt = fn(spike_rtt : Double) -> (Double, Double) {
+    let mut clock = 0.0
+    let mut total_wait = 0.0
+    let p = Pace::new()
+    // Seed 20ms base RTT at t=0, then sample `spike_rtt` at t=300ms (past 250ms adjust window).
+    let _ = p.delay(0.0, [RttSample::{ key: "peer1", ms: 20.0 }])
+    clock = 300.0
+    let c = S3Client::new(
+      target,
+      fn() -> Int64 { clock.to_int64() },
+      fn(_m : String, _u : String, _hs : Map[String, String], _b : Bytes) -> Result[S3HttpResponse, String] {
+        Ok(S3HttpResponse::{ status: 200, headers: Map::new(), body: Bytes::new(0) })
+      },
+      pace=Some(S3Pace::{
+        take_wait: fn(n : Int, c : Double, at : Double, r : Array[RttSample]) -> Double { p.take_wait_ms(n, c, at, r) },
+        rate: fn() -> Double { 1000000.0 },
+        now_ms: fn() -> Double { clock },
+        rtts: fn() -> Array[RttSample] { [RttSample::{ key: "peer1", ms: spike_rtt }] },
+        sleep: fn(ms : Double) -> Bool {
+          total_wait = total_wait + ms
+          clock = clock + ms
+          true
+        },
+      }),
+    )
+    debug_assert(c.object_request("PUT", "k-ledbat", Map::new(), payload).is_ok(), "LEDBAT differential PUT ok")
+    let final_rate = p.rate(1000000.0, clock, [RttSample::{ key: "peer1", ms: spike_rtt }])
+    (total_wait, final_rate)
+  }
+  let (low_wait, low_rate) = run_with_rtt(20.0)
+  let (high_wait, high_rate) = run_with_rtt(200.0)
+  debug_assert(high_rate < low_rate, "LEDBAT high RTT queuing delay reduces effective rate below low RTT")
+  debug_assert(high_wait > low_wait * 1.25, "LEDBAT high RTT queuing delay produces materially longer total wait")
+
+  // 3. Cancellation during pacing aborts immediately with Offline and sends 0 HTTP requests.
+  let mut http_calls = 0
+  let cancel_pace = Pace::new()
+  let c3 = S3Client::new(
+    target,
+    fn() -> Int64 { 0L },
+    fn(_m : String, _u : String, _hs : Map[String, String], _b : Bytes) -> Result[S3HttpResponse, String] {
+      http_calls = http_calls + 1
+      Ok(S3HttpResponse::{ status: 200, headers: Map::new(), body: Bytes::new(0) })
+    },
+    pace=Some(S3Pace::{
+      take_wait: fn(n : Int, c : Double, at : Double, r : Array[RttSample]) -> Double { cancel_pace.take_wait_ms(n, c, at, r) },
+      rate: fn() -> Double { 1000000.0 },
+      now_ms: fn() -> Double { 0.0 },
+      rtts: fn() -> Array[RttSample] { [] },
+      sleep: fn(_ms : Double) -> Bool { false },
+    }),
+  )
+  match c3.object_request("PUT", "k3", Map::new(), payload) {
+    Err(S3ErrorKind::Offline) => ()
+    _ => panic("expected Offline on cancelled pace sleep")
+  }
+  debug_assert(http_calls == 0, "cancelled pace sleep sends zero HTTP requests")
+}
+
+test "evictArchivedAfterDays: 15 by default, a whole number of days 0..3650, said in the view, refused otherwise" {
+  let none = read_backup_config(base_codec::json_obj([]))
+  assert(none.evict_archived_after_days == 15)
+  let at = fn(v : base_codec::Json) -> Int {
+    read_backup_config(base_codec::json_obj([("backup", base_codec::json_obj([("evictArchivedAfterDays", v)]))])).evict_archived_after_days
+  }
+  assert(at(base_codec::json_num(0.0)) == 0)
+  assert(at(base_codec::json_num(30.0)) == 30)
+  assert(at(base_codec::json_num(3650.0)) == 3650)
+  // (a persisted value out of range or not whole is read as the default, never crashing reads)
+  assert(at(base_codec::json_num(3651.0)) == 15)
+  assert(at(base_codec::json_num(1.5)) == 15)
+  assert(at(base_codec::json_num(-1.0)) == 15)
+  assert(at(base_codec::json_str("7")) == 15)
+  let view = build_backup_view(none, [], fn(_id) { S3TargetStatus::{ to: 0.to_int64(), at: None, error: None, reason: None } })
+  assert(base_codec::json_stringify(backup_view_to_json(view)).contains("\"evictArchivedAfterDays\":15"))
+  match apply_backup_update(base_codec::json_obj([]), base_codec::json_obj([("evictArchivedAfterDays", base_codec::json_num(0.0))]), fn(_n) { "" }) {
+    Ok(r) => assert(r.backup.evict_archived_after_days == 0)
+    Err(_) => assert(false)
+  }
+  match apply_backup_update(base_codec::json_obj([]), base_codec::json_obj([("evictArchivedAfterDays", base_codec::json_num(2.5))]), fn(_n) { "" }) {
+    Ok(_) => assert(false)
+    Err(e) => assert(e.contains("evictArchivedAfterDays"))
+  }
+  match apply_backup_update(base_codec::json_obj([]), base_codec::json_obj([("evictArchivedAfterDays", base_codec::json_num(4000.0))]), fn(_n) { "" }) {
+    Ok(_) => assert(false)
+    Err(e) => assert(e.contains("evictArchivedAfterDays"))
+  }
 }

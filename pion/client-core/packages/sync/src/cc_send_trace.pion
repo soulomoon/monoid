@@ -1,0 +1,249 @@
+// chat.send.e2e follows the live stream after the station POST. Request keys identify the write locally.
+import "base_codec"
+import "effect"
+import "shell"
+import "store"
+
+let SEND_TRACE_TIMEOUT_MS : Int = 30000
+
+struct ChatSendTrace {
+  key : String
+  mut station : String
+  mut session : Option[String]
+  mut thread : Option[Int]
+  began : Int64
+  mut ack : Option[Int64]
+  mut deadline : Option[effect::Fiber[Unit]]
+}
+
+fn ClientCore::start_send_trace(self : ClientCore, st : String, key : String, thread : Option[Int], session : Option[String]) -> Unit {
+  let reports = self.client_reports
+  if reports.on == Some(false) {
+    return
+  }
+  let rt = self.rt
+  let session = match session {
+    Some(k) if k.length() > 0 => Some(k)
+    _ => match thread { Some(n) => self.lookup_session_for_thread(st, n); None => None }
+  }
+  reports.supersede_sends(st, session, thread, rt.now())
+  reports.send_seq += 1
+  let id = reports.send_seq
+  let trace = ChatSendTrace::{ key, station: st, session, thread, began: rt.now(), ack: None, deadline: None }
+  reports.sends.set(id, trace)
+  reports.index_send(id, trace)
+  trace.deadline = Some(rt.fork_quiet_named("chat-send-trace", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: deadline for the first assistant activity
+    effect::sleep_k(SEND_TRACE_TIMEOUT_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+      if ex is effect::Exit::Succeeded(_) {
+        trace.deadline = None
+        reports.finish_send(id, "timeout", rt.now())
+      }
+      done(ex)
+    })
+  }))
+}
+
+fn ChatSendTrace::cancel(self : ChatSendTrace) -> Unit {
+  let deadline = self.deadline
+  self.deadline = None
+  match deadline { Some(f) => f.interrupt(); None => () }
+}
+
+fn send_station_id(st : String) -> String {
+  let bits = st.split("/")
+  bits[bits.length() - 1]
+}
+
+fn ClientReports::finish_send(self : ClientReports, id : Int, outcome : String, now : Int64) -> Unit {
+  let trace = match self.sends.get(id) {
+    Some(t) => t
+    None => return
+  }
+  self.sends.remove(id)
+  self.detach_send(id, trace)
+  trace.cancel()
+  let attrs = [
+    ("stillfail.station", base_codec::json_str(send_station_id(trace.station))),
+    ("stillfail.outcome", base_codec::json_str(outcome)),
+  ]
+  match trace.ack {
+    Some(ms) => attrs.push(("stillfail.ack_ms", base_codec::json_int64(ms)))
+    None => ()
+  }
+  if outcome == "live" {
+    attrs.push(("stillfail.first_live_ms", base_codec::json_int64(now - trace.began)))
+  }
+  self.record("chat.send.e2e", attrs, status_code=if outcome == "failed" { 2 } else { 1 })
+}
+
+fn send_target_keys(st : String, session : Option[String], thread : Option[Int]) -> Array[String] {
+  let keys : Array[String] = []
+  match session { Some(s) => keys.push(st + "\ns:" + s); None => () }
+  match thread { Some(n) => keys.push(st + "\nt:" + n.to_string()); None => () }
+  keys
+}
+
+fn ChatSendTrace::keys(self : ChatSendTrace) -> Array[String] {
+  let keys = send_target_keys(self.station, self.session, self.thread)
+  keys.push(self.station + "\nk:" + self.key)
+  keys
+}
+
+fn ClientReports::index_send(self : ClientReports, id : Int, trace : ChatSendTrace) -> Unit {
+  for key in trace.keys() { self.send_targets.set(key, id) }
+}
+
+fn ClientReports::detach_send(self : ClientReports, id : Int, trace : ChatSendTrace) -> Unit {
+  for key in trace.keys() {
+    if self.send_targets.get(key) == Some(id) { self.send_targets.remove(key) }
+  }
+}
+
+fn ClientReports::supersede_sends(self : ClientReports, st : String, session : Option[String], thread : Option[Int], now : Int64, except : Int = -1) -> Unit {
+  for key in send_target_keys(st, session, thread) {
+    match self.send_targets.get(key) {
+      Some(id) if id != except => self.finish_send(id, "superseded", now)
+      _ => ()
+    }
+  }
+}
+
+fn ClientReports::move_send(self : ClientReports, id : Int, trace : ChatSendTrace, st : String, session : Option[String], thread : Option[Int], now : Int64) -> Unit {
+  for key in send_target_keys(st, session, thread) {
+    match self.send_targets.get(key) {
+      Some(other) if other > id => {
+        self.finish_send(id, "superseded", now)
+        return
+      }
+      _ => ()
+    }
+  }
+  self.detach_send(id, trace)
+  self.supersede_sends(st, session, thread, now, except=id)
+  trace.station = st
+  trace.session = session
+  trace.thread = thread
+  self.index_send(id, trace)
+}
+
+fn ClientReports::send_moved(self : ClientReports, from : String, session : String, thread : Option[Int], target : store::ChatLocation, now : Int64) -> Unit {
+  for key in send_target_keys(from, Some(session), thread) {
+    match self.send_targets.get(key) {
+      Some(id) => match self.sends.get(id) {
+        Some(trace) => self.move_send(id, trace, target.station, Some(target.session), target.thread, now)
+        None => ()
+      }
+      None => ()
+    }
+  }
+}
+
+fn ClientReports::send_id(self : ClientReports, st : String, key : String) -> Option[Int] {
+  self.send_targets.get(st + "\nk:" + key)
+}
+
+fn ClientReports::pending_discarded(self : ClientReports, st : String, session : String, key : String) -> Unit {
+  let id = match self.send_id(st, key) { Some(i) => i; None => return }
+  match self.sends.get(id) {
+    Some(t) if t.session == Some(session) => self.finish_send(id, "failed", self.clock.now())
+    _ => ()
+  }
+}
+
+fn ClientReports::send_failed(self : ClientReports, id : Option[Int], now : Int64) -> Unit {
+  match id { Some(i) => self.finish_send(i, "failed", now); None => () }
+}
+
+fn ClientReports::send_ack(self : ClientReports, id : Option[Int], now : Int64) -> Unit {
+  match id {
+    Some(i) => match self.sends.get(i) {
+      Some(t) if t.ack.is_none() => t.ack = Some(now - t.began)
+      _ => ()
+    }
+    None => ()
+  }
+}
+
+fn LocalOutbox::send_trace_id(self : LocalOutbox, st : String, key : String) -> Option[Int] {
+  match self.send_reports { Some(r) => r.send_id(st, key); None => None }
+}
+
+fn LocalOutbox::send_failed(self : LocalOutbox, st : String, key : String) -> Unit {
+  match self.send_reports {
+    Some(r) => r.send_failed(r.send_id(st, key), r.clock.now())
+    None => ()
+  }
+}
+
+fn LocalOutbox::pending_trace_target(self : LocalOutbox, st : String, key : String, target : Option[(String, Int)]) -> Unit {
+  let r = match self.send_reports { Some(reports) => reports; None => return }
+  let session = if key.starts_with(PENDING_PREFIX) { key } else { PENDING_PREFIX + key }
+  let id = match r.send_targets.get(st + "\ns:" + session) { Some(i) => i; None => return }
+  match (target, r.sends.get(id)) {
+    (Some((s, th)), Some(trace)) => r.move_send(id, trace, st, Some(s), Some(th), r.clock.now())
+    (None, _) => r.finish_send(id, "failed", r.clock.now())
+    _ => ()
+  }
+}
+
+fn LocalOutbox::retarget_send(self : LocalOutbox, id : Option[Int], target : store::ChatLocation) -> Unit {
+  let r = match self.send_reports { Some(reports) => reports; None => return }
+  match id {
+    Some(i) => match r.sends.get(i) {
+      Some(t) => r.move_send(i, t, target.station, Some(target.session), target.thread, r.clock.now())
+      None => ()
+    }
+    None => ()
+  }
+}
+
+fn ClientReports::send_live(self : ClientReports, st : String, session : Option[String], thread : Option[Int], now : Int64) -> Unit {
+  for key in send_target_keys(st, session, thread) {
+    match self.send_targets.get(key) {
+      Some(id) => self.finish_send(id, "live", now)
+      None => ()
+    }
+  }
+}
+
+// Count bytes at the wire before decoding.
+fn StationTransport::with_reported_replies(self : StationTransport, st : String, reports : ClientReports, host : shell::Shell) -> StationTransport {
+  StationTransport::{
+    ..self,
+    request_k: fn(method, path, headers, body, done) {
+      (self.request_k)(method, path, headers, body, fn(ex) {
+        match ex {
+          effect::Exit::Succeeded(r) if (r.status >= 200 && r.status < 300) || r.status == 304 =>
+          reports.back_reply(st, path, body, r.body.length().to_int64())
+          _ => ()
+        }
+        done(ex)
+      })
+    },
+  }.with_decoded_replies(host)
+}
+
+// Only newly committed events count. Session summaries arrive even with spare=1 on the stream.
+fn StationEvents::send_activity(self : StationEvents, name : String, data : base_codec::Json) -> Unit {
+  let r = match self.woke.reports { Some(reports) if reports.sends.length() > 0 => reports; _ => return }
+  if name == "send-session" {
+    if j_bool(data, "running") || j_str(data, "process") == "running" {
+      r.send_live(self.station, j_opt_str(data, "key"), None, r.clock.now())
+    }
+  } else {
+    let th = match j_opt_u64(data, "id") { Some(n) => n.to_int(); None => return }
+    match base_codec::json_get(data, "entries") {
+      Some(base_codec::Json::Arr(xs)) => {
+        for entry in xs {
+          if j_str(entry, "authorKind") == "agent" || j_str(entry, "kind") == "assistant" ||
+          j_str(entry, "role") == "assistant" || j_str(entry, "from") == "agent" {
+            r.send_live(self.station, None, Some(th), r.clock.now())
+            break
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}

@@ -561,11 +561,11 @@ describe("the program's directory sync, as the TypeScript's", { concurrency: tru
     assert.ok(Buffer.byteLength(JSON.stringify(gpages[1])) <= 160);
   });
 
-  test("multi-page UTF-8 sync.commit stays strictly within 512 KiB per page and matches reference 0-diff", async () => {
+  test("multi-page UTF-8 sync.commit stays strictly within 192 KiB per page and matches reference 0-diff", async () => {
     const [p, q] = [await pair(), await pair()];
     const dir = join(tempdir(), "utf8-pages");
     mkdirSync(dir);
-    // 2600 files with 207-byte multi-byte UTF-8 names (~280 B/entry in set, ~210 B/entry in remove) -> >512 KiB (>1 page each)
+    // 2600 files with 207-byte multi-byte UTF-8 names (~280 B/entry in set, ~210 B/entry in remove) -> >512 KiB (>2 pages each)
     const pad = "中文目录测试😀".repeat(9);
     for (let i = 0; i < 2600; i++) {
       writeFileSync(join(dir, `${pad}-${i}.txt`), "x");
@@ -575,9 +575,9 @@ describe("the program's directory sync, as the TypeScript's", { concurrency: tru
     assert.ok(commits1.length >= 2, `expected multi-page commit, got ${commits1.length}`);
     for (const { request } of commits1) {
       const { workspace: _w, session: _s, key: _k, method: _m, ...payload } = request;
-      assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 512 * 1024);
+      assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 192 * 1024);
     }
-    // Remove all of them -> multi-page remove commit also stays within 512 KiB
+    // Remove all of them -> multi-page remove commit also stays within 192 KiB
     for (let i = 0; i < 2600; i++) rmSync(join(dir, `${pad}-${i}.txt`));
     writeFileSync(join(dir, "keep.txt"), "k");
     await syncedAlike(p, q, "up2", dir);
@@ -585,7 +585,7 @@ describe("the program's directory sync, as the TypeScript's", { concurrency: tru
     assert.ok(commits2.length >= 2, `expected multi-page remove commit, got ${commits2.length}`);
     for (const { request } of commits2) {
       const { workspace: _w, session: _s, key: _k, method: _m, ...payload } = request;
-      assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 512 * 1024);
+      assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 192 * 1024);
     }
   });
 

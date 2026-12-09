@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as httpServer, request } from "node:http";
 import { type AddressInfo, createServer as netServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -42,6 +42,35 @@ export const fresh = (what: string) => {
 export const children: ChildProcess[] = [];
 export const closers: (() => void)[] = [];
 let registered = false;
+/// Recursively restores owner read/write/execute permissions on directories without following symlinks (and on
+/// non-hardlinked regular files on Windows only), so `rmSync` never fails with EACCES on read-only test trees
+/// while never mutating inode permissions of external hardlink or symlink targets.
+function makeWritableTree(p: string): void {
+  let st;
+  try {
+    st = lstatSync(p);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    try {
+      chmodSync(p, (st.mode & 0o777) | 0o700);
+    } catch {}
+    let entries: string[];
+    try {
+      entries = readdirSync(p);
+    } catch {
+      return;
+    }
+    for (const name of entries) makeWritableTree(join(p, name));
+  } else if (process.platform === "win32" && st.nlink === 1) {
+    try {
+      chmodSync(p, (st.mode & 0o777) | 0o600);
+    } catch {}
+  }
+}
+
 /// Registers the cleanup of this file's process once: closers run, children killed, their runners' process groups
 /// ended, the directories `fresh` made removed. Each test file calls it at its top.
 export function setupRetireHarness(): void {
@@ -68,7 +97,12 @@ export function setupRetireHarness(): void {
         } catch {}
       }
     }
-    if (process.env.STATION_KEEP !== "1") for (const d of dirs) rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    if (process.env.STATION_KEEP !== "1") {
+      for (const d of dirs) {
+        makeWritableTree(d);
+        rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      }
+    }
   });
 }
 
@@ -229,6 +263,8 @@ export async function launch(data: string, app: string, env: Record<string, stri
     env: {
       HOME: fresh("home"), TMPDIR: tmpdir(),
       STILLFAIL_RUNNER: runner, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_AGENT_NICE: "0", STILLFAIL_HELD_EVERY_MS: "200",
+      // Hermetic loopback defaults (matching hub_rig/src/main.pion) so fake OAuth creds never probe live Anthropic / platform.claude.com.
+      STILLFAIL_ANTHROPIC_API: "http://127.0.0.1:1", STILLFAIL_CLAUDE_TOKEN_URL: "http://127.0.0.1:1/v1/oauth/token",
       ...env,
     },
   });

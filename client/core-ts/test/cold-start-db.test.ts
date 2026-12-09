@@ -10,6 +10,7 @@ import { Accounts, STORAGE_KEY, type StoredAccount } from "../src/accounts.ts";
 import { COMMA_ACCOUNT_KEY, COMMA_PENDING_SIGNOUT_KEY, COMMA_SESSION_KEY, commaAccountProvider } from "../src/comma.ts";
 import { Core } from "../src/core.ts";
 import { Data, dbName } from "../src/data.ts";
+import { CoreError } from "../src/error.ts";
 import { AccountDb } from "../src/db/account.ts";
 import { KEPT } from "../src/db/kept.ts";
 import { CHAT_MADE } from "../src/db/schema.ts";
@@ -5884,4 +5885,99 @@ test("workspaces topic exposes authoritative ownedWorkspaces and invalidates on 
   assert.ok(s2Row?.ownedWorkspaces?.includes("ws2"), "s2 must own ws2 after s1 DB recovery");
   assert.ok(s2Row?.ownedWorkspaces?.includes("ws-unowned"), "s2 must own ws-unowned after s1 DB recovery");
   await core.close();
+});
+
+test("R2-E1: post-outbox chat.send interrupt or deliver cancelled/auth_stale emits outbox_kept while keeping outbox row", async () => {
+  // Case 1: Core.close() interrupts chat.send AFTER outboxAdd (during deliver) -> code is "outbox_kept", row remains in outbox.
+  {
+    const { host } = setupTwoAccountHost();
+    host.fetch = () => Effect.fail(new HostError("offline"));
+    const core = await Core.create(host, { clock: host.time.clock });
+    await run(core.inner.data.openAccounts(["s1"]));
+    core.inner.data.put("me", "s1", { user: { sub: "s1" }, workspaces: [{ id: "ws1", name: "WS 1" }] });
+    core.inner.cloudSync.recomputeOwners();
+    const deliverStarted = Deferred.makeUnsafe<void>();
+    const holdDeliver = Deferred.makeUnsafe<void>();
+    core.inner.viewCalls.deliver = () =>
+      Effect.gen(function* () {
+        Deferred.doneUnsafe(deliverStarted, Effect.void);
+        yield* Deferred.await(holdDeliver);
+        return null;
+      });
+    const ui = core.connect();
+    const ack = Deferred.makeUnsafe<J>();
+    const origEmit = core.inner.host.emit.bind(core.inner.host);
+    core.inner.host.emit = (c, m) => {
+      origEmit(c, m);
+      if (m.id === 901 && ("ok" in m || "error" in m)) Deferred.doneUnsafe(ack, Effect.succeed(m));
+    };
+    core.receive(ui, { kind: "call", id: 901, call: "chat.send", params: { station: "ws1/st1", thread: 7, text: "keep-in-outbox" } });
+    await Effect.runPromise(Deferred.await(deliverStarted));
+    assert.equal(core.inner.data.db("s1")!.locals("outbox").length, 1, "message persisted in outbox before deliver");
+    await core.close();
+    const res = await Effect.runPromise(Deferred.await(ack));
+    assert.equal(res.error?.code, "outbox_kept", `post-outbox close interrupt must emit outbox_kept, got: ${JSON.stringify(res)}`);
+  }
+
+  // Case 2: deliver() itself fails with cancelled or auth_stale AFTER outboxAdd -> mapped to "outbox_kept" so UI never duplicates draft.
+  for (const code of ["cancelled", "auth_stale"] as const) {
+    const { host } = setupTwoAccountHost();
+    host.fetch = () => Effect.fail(new HostError("offline"));
+    const core = await Core.create(host, { clock: host.time.clock });
+    await run(core.inner.data.openAccounts(["s1"]));
+    core.inner.data.put("me", "s1", { user: { sub: "s1" }, workspaces: [{ id: "ws1", name: "WS 1" }] });
+    core.inner.cloudSync.recomputeOwners();
+    core.inner.viewCalls.deliver = () => Effect.fail(new CoreError(code, `post-outbox ${code}`));
+    const ui = core.connect();
+    const ack = Deferred.makeUnsafe<J>();
+    const origEmit = core.inner.host.emit.bind(core.inner.host);
+    core.inner.host.emit = (c, m) => {
+      origEmit(c, m);
+      if (m.id === 902 && ("ok" in m || "error" in m)) Deferred.doneUnsafe(ack, Effect.succeed(m));
+    };
+    core.receive(ui, { kind: "call", id: 902, call: "chat.send", params: { station: "ws1/st1", thread: 7, text: `post-${code}` } });
+    const res = await Effect.runPromise(Deferred.await(ack));
+    assert.equal(res.error?.code, "outbox_kept", `post-outbox deliver ${code} must map to outbox_kept, got: ${JSON.stringify(res)}`);
+    assert.equal(core.inner.data.db("s1")!.locals("outbox").length, 1, "outbox row remains persisted");
+    await core.close();
+  }
+
+  // Case 3: Core.close() interrupts chat.send BEFORE outboxAdd (while awaiting deferred owner verification) -> emits "cancelled" with 0 outbox rows.
+  {
+    const { host } = setupTwoAccountHost();
+    host.fetch = () => Effect.fail(new HostError("offline"));
+    const seed = await Core.create(host, { clock: host.time.clock });
+    await run(seed.inner.data.openAccounts(["s1", "s2"]));
+    seed.inner.data.put("me", "s1", { user: { sub: "s1" }, workspaces: [{ id: "ws1", name: "WS 1" }, { id: "ws-both", name: "Both" }] });
+    seed.inner.data.put("me", "s2", { user: { sub: "s2" }, workspaces: [{ id: "ws2", name: "WS 2" }, { id: "ws-both", name: "Both" }] });
+    seed.inner.cloudSync.recomputeOwners();
+    await run(seed.inner.data.written);
+    await seed.close();
+
+    const gateS1 = Deferred.makeUnsafe<void>();
+    const s1Started = Deferred.makeUnsafe<void>();
+    const origOpen = host.openDb.bind(host);
+    host.openDb = (name: string) =>
+      Effect.gen(function* () {
+        if (name === dbName("s1")) {
+          Deferred.doneUnsafe(s1Started, Effect.void);
+          yield* Deferred.await(gateS1);
+        }
+        return yield* origOpen(name);
+      });
+    const core = await Core.create(host, { clock: host.time.clock });
+    const ui = core.connect();
+    const ack = Deferred.makeUnsafe<J>();
+    const origEmit = core.inner.host.emit.bind(core.inner.host);
+    core.inner.host.emit = (c, m) => {
+      origEmit(c, m);
+      if (m.id === 903 && ("ok" in m || "error" in m)) Deferred.doneUnsafe(ack, Effect.succeed(m));
+    };
+    core.receive(ui, { kind: "call", id: 903, call: "chat.send", params: { station: "ws-both/st1", thread: 7, text: "pre-outbox-close" } });
+    await Effect.runPromise(Deferred.await(s1Started));
+    await core.close();
+    const res = await Effect.runPromise(Deferred.await(ack));
+    assert.equal(res.error?.code, "cancelled", `pre-outbox close interrupt must still emit cancelled, got: ${JSON.stringify(res)}`);
+    assert.deepEqual(core.inner.data.db("s2")!.locals("outbox"), [], "no outbox row written before close");
+  }
 });

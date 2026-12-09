@@ -1,0 +1,722 @@
+import "base_codec"
+import "builders_recent"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sessions_actors"
+import "sessions_core"
+import "sql_db"
+import "station_common"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+// Wave 7 Part B (Batch-7 R2) deep parity tests for `test_coverage_chat_conversation.json`:
+// - `station/test/chat-list-index.test.ts` (zero-historical-read install catching even inline DDL SELECTs + O(1) vm_steps + re-install 0 BEGIN)
+// - `station/test/chat-create-opener.test.ts` (full multi-turn U1 -> end -> U2 -> local chat_create + top-level create_peer_chat_with -> background -> job -> NULL -> starter)
+// - `station/test/chat-handover-history.test.ts` (top-level MoveHandle::move_chat_group_with no_history wiring + askHistory refusal)
+// - `station/test/conversation-handover.test.ts` (top-level MoveHandle::hand_with + move_chat_group_with group job follow-up + chats_in whole-move dedup)
+
+fn w7b_tmp_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/w7b-chat-" + tag + "-" + station_sys::random_hex(6).unwrap_or("000000")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn w7b_rm_dir(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn w7b_move_handle(data : String) -> MoveHandle {
+  MoveHandle::{
+    asks: Channel::new(4),
+    peers: host_mesh::PeerQueue::new(),
+    turns: Channel::new(4),
+    state: Mutex::new(Map::new()),
+    share: None,
+    waiting: Mutex::new(Map::new()),
+    pending: Mutex::new(Map::new()),
+    logins: host_upkeep::MachineLogins::new(),
+    rosters: host_mesh::RosterLatch::new(),
+    exchanging: Mutex::new(Map::new()),
+    exchanging_waiter: Mutex::new(Map::new()),
+    unanswered: Mutex::new(Map::new()),
+    sizes: host_upkeep::MoveSizes::open(data),
+    sizes_wake: host_mesh::RosterLatch::new(),
+    usage_wake: host_mesh::RosterLatch::new(),
+    usage_stop: AtomicInt::new(0),
+    usage_pending: Mutex::new([]),
+    held_plan: host_upkeep::HeldMovePlans::new(),
+    stop_token: host_runtime::CancelToken::new(),
+    once: host_mesh::OnceBook::new(),
+    move_off: AtomicInt::new(0),
+    turn_wait_ch: Mutex::new(Map::new()),
+  }
+}
+
+fn w7b_seed_recent_history(db : sql_db::Db, count : Int) -> Unit {
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<count {
+        let tid = (i + 1).to_int64()
+        let key = "chat:hist-" + i.to_string()
+        let _ = t.run(
+          "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,'claude','cc','/w',?1,?2,?2,'w1')",
+          [base_codec::json_str(key), sql_db::int64_to_json(1000L + tid)],
+        )?
+        let _ = t.run(
+          "INSERT INTO threads(id,surface,channel,thread_ts,title,created_at,home) VALUES(?1,'ember','CHAT',?2,'Hist',?3,?4)",
+          [sql_db::int64_to_json(tid), base_codec::json_str("h." + i.to_string()), sql_db::int64_to_json(1000L + tid), base_codec::json_str(key)],
+        )?
+        let _ = t.run(
+          "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',?3)",
+          [sql_db::int64_to_json(tid), base_codec::json_str(key), sql_db::int64_to_json(1000L + tid)],
+        )?
+        let _ = t.run(
+          "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(?1,1,'message','person','ada','hello',?2)",
+          [sql_db::int64_to_json(tid), sql_db::int64_to_json(2000L + tid)],
+        )?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed recent history",
+  )
+}
+
+fn w7b_is_ident_char(b : Int) -> Bool {
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn w7b_ends_with_word(s : String, word : String) -> Bool {
+  let t = station_common::ascii_lower(s.trim())
+  if !t.ends_with(word) { return false }
+  if t.length() == word.length() { return true }
+  let prev = t.to_bytes()[t.length() - word.length() - 1].to_int()
+  !w7b_is_ident_char(prev)
+}
+
+fn w7b_split_top_level_stmts(raw_sql : String) -> Array[String] {
+  // Split SQLite statements respecting quotes, comments, and `CREATE TRIGGER ... BEGIN ...; END;`
+  // without relying on line breaks (catches same-line `END; SELECT ...`).
+  let out : Array[String] = []
+  let bytes = raw_sql.to_bytes()
+  let n = bytes.length()
+  let mut start = 0
+  let mut i = 0
+  let mut in_sq = false
+  let mut in_dq = false
+  let mut in_line_comment = false
+  let mut in_block_comment = false
+  let mut in_trigger = false
+  while i < n {
+    let c = bytes[i].to_int()
+    let next = if i + 1 < n { bytes[i + 1].to_int() } else { 0 }
+    if in_line_comment {
+      if c == 10 { in_line_comment = false }
+      i = i + 1
+      continue
+    }
+    if in_block_comment {
+      if c == 42 && next == 47 { in_block_comment = false; i = i + 2 } else { i = i + 1 }
+      continue
+    }
+    if in_sq {
+      if c == 39 {
+        if next == 39 { i = i + 2 } else { in_sq = false; i = i + 1 }
+      } else {
+        i = i + 1
+      }
+      continue
+    }
+    if in_dq {
+      if c == 34 {
+        if next == 34 { i = i + 2 } else { in_dq = false; i = i + 1 }
+      } else {
+        i = i + 1
+      }
+      continue
+    }
+    if c == 45 && next == 45 { in_line_comment = true; i = i + 2; continue }
+    if c == 47 && next == 42 { in_block_comment = true; i = i + 2; continue }
+    if c == 39 { in_sq = true; i = i + 1; continue }
+    if c == 34 { in_dq = true; i = i + 1; continue }
+    if c == 59 {
+      let chunk = raw_sql.slice(start, i).trim()
+      let low = station_common::ascii_lower(chunk)
+      if !in_trigger && low.starts_with("create trigger ") {
+        in_trigger = true
+      }
+      if in_trigger {
+        if w7b_ends_with_word(chunk, "end") {
+          if chunk != "" { out.push(chunk) }
+          start = i + 1
+          in_trigger = false
+        }
+      } else {
+        if chunk != "" { out.push(chunk) }
+        start = i + 1
+      }
+    }
+    i = i + 1
+  }
+  let tail = raw_sql.slice(start, n).trim()
+  if tail != "" { out.push(tail) }
+  out
+}
+
+fn w7b_eqp_reads_history(detail : String) -> Bool {
+  let low = station_common::ascii_lower(detail)
+  if !low.contains("scan ") && !low.contains("search ") {
+    return false
+  }
+  let forbidden = ["entries", "thread_state", "sessions", "thread_sessions"]
+  for tbl in forbidden {
+    if low.contains(tbl) {
+      return true
+    }
+  }
+  false
+}
+
+fn w7b_observe_install(count : Int) -> (Int, Int64, Int) {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, wait_ms=1).is_ok(), "schema")
+  w7b_seed_recent_history(db, count)
+  let observed_sqls : Array[(String, Array[base_codec::Json])] = []
+  let mut total_steps = 0L
+  let mut begins = 0
+  db.set_query_observer(Some(fn(raw_sql : String, params : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    total_steps = total_steps + vm_steps.to_int64()
+    if raw_sql.trim().starts_with("BEGIN") { begins = begins + 1 }
+    observed_sqls.push((raw_sql, params))
+  }))
+  debug_assert(builders_recent::install_global(db).is_ok(), "install_global")
+  let mut reinstall_begins = 0
+  db.set_query_observer(Some(fn(raw_sql : String, _params : Array[base_codec::Json], _rows : Int, _vm_steps : Int) -> Unit {
+    if raw_sql.trim().starts_with("BEGIN") { reinstall_begins = reinstall_begins + 1 }
+  }))
+  debug_assert(builders_recent::install_global(db).is_ok(), "re-install")
+  db.set_query_observer(None)
+  debug_assert(reinstall_begins == 0, "re-install must not start a transaction")
+  // Verify every non-DDL statement executed inside install_global (including Db::exec batches)
+  // via SQLite's own EXPLAIN QUERY PLAN (catches `main.entries`, quoted identifiers, CTEs, subqueries)
+  // and measure real SQLite VM steps on SELECT queries.
+  let mut hist_reads = 0
+  let mut exec_select_steps = 0L
+  db.set_query_observer(Some(fn(_raw : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+    exec_select_steps = exec_select_steps + vm.to_int64()
+  }))
+  for pair in observed_sqls {
+    let (raw_sql, params) = pair
+    let stmts = w7b_split_top_level_stmts(raw_sql)
+    for stmt in stmts {
+      let low = station_common::ascii_lower(stmt)
+      if low.starts_with("begin") || low.starts_with("commit") || low.starts_with("rollback") || low.starts_with("pragma") || low.starts_with("create ") {
+        continue
+      }
+      let eqp_params = if stmts.length() == 1 { params } else { [] }
+      // Run real SQLite EXPLAIN QUERY PLAN (works on SELECT, INSERT, UPDATE, DELETE, WITH).
+      match db.all("EXPLAIN QUERY PLAN " + stmt, eqp_params) {
+        Ok(rows) => {
+          for r in rows {
+            if w7b_eqp_reads_history(text_column(r, "detail")) {
+              hist_reads = hist_reads + 1
+            }
+          }
+        }
+        Err(e) => panic("EXPLAIN QUERY PLAN failed for `" + stmt + "`: " + e.message)
+      }
+      // Measure real SQLite SQLITE_STMTSTATUS_VM_STEP for any SELECT/WITH executed via Db::exec.
+      if stmts.length() > 1 && (low.starts_with("select ") || low.starts_with("with ")) {
+        let _ = db.all(stmt, [])
+      }
+    }
+  }
+  db.set_query_observer(None)
+  total_steps = total_steps + exec_select_steps
+  match builders_recent::page(db, None, None, 5) {
+    Ok(None) => ()
+    _ => panic("unread global recent index must remain Unprepared right after install")
+  }
+  db.close()
+  (hist_reads, total_steps, begins)
+}
+
+test "parity(chat-list-index): install_global reads zero historical tables across every SQL statement and keeps O(1) vm_steps" {
+  let (reads_50, steps_50, begins_50) = w7b_observe_install(50)
+  let (reads_500, steps_500, begins_500) = w7b_observe_install(500)
+  debug_assert(reads_50 == 0 && reads_500 == 0, "install must never read historical tables: " + reads_50.to_string() + "/" + reads_500.to_string())
+  debug_assert(begins_50 == 1 && begins_500 == 1, "first install uses one transaction")
+  debug_assert(steps_50 > 0L && steps_50 == steps_500, "install vm_steps must be O(1) independent of historical rows: " + steps_50.to_string() + " vs " + steps_500.to_string())
+}
+
+test "parity(chat-create-opener): full multi-turn U1 -> finish -> U2 -> local chat_create + create_peer_chat_with -> background -> job -> legacy NULL -> starter fallback" {
+  let dir = w7b_tmp_dir("create-opener")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, wait_ms=1).is_ok(), "schema")
+
+  let key = "cl:C1:100.1"
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by,ws) VALUES(?1,'cl','thread','claude','cc',?2,'tok',100,100,'U1','ws1')",
+      [base_codec::json_str(key), base_codec::json_str(dir)],
+    ).is_ok(),
+    "insert session",
+  )
+  debug_assert(
+    db.run(
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at,created_by) VALUES(10,'slack:T1','C1','100.1',100,'U1')",
+      [],
+    ).is_ok(),
+    "insert thread",
+  )
+  debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(10,?1,'cl',100)", [base_codec::json_str(key)]).is_ok(), "join thread")
+
+  let mem = sessions_core::MemHostTransport::new()
+  let host = sessions_core::SessionHost::for_test(mem)
+  let hub_gen = sessions_core::HubGen::new(host, 0)
+  let sdb = sessions_actors::StoreDb::{
+    all: fn(sql : String, params : Array[base_codec::Json]) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] { db.all(sql, params) },
+    run: fn(sql : String, params : Array[base_codec::Json]) -> Result[Int, sql_db::SqlError] { db.run(sql, params) },
+    tx_err: fn(body : (sessions_actors::StoreDb) -> Result[base_codec::Json, sql_db::SqlError]) -> Result[base_codec::Json, sql_db::SqlError] {
+      db.tx(fn(t : sql_db::Db) -> Result[base_codec::Json, sql_db::SqlError] {
+        let tx_sdb = sessions_actors::StoreDb::{
+          all: fn(s : String, p : Array[base_codec::Json]) -> Result[Array[Map[String, base_codec::Json]], sql_db::SqlError] { t.all(s, p) },
+          run: fn(s : String, p : Array[base_codec::Json]) -> Result[Int, sql_db::SqlError] { t.run(s, p) },
+          tx_err: fn(_b : (sessions_actors::StoreDb) -> Result[base_codec::Json, sql_db::SqlError]) -> Result[base_codec::Json, sql_db::SqlError] { Err(sql_db::sql_error(1, "nested tx")) },
+        }
+        body(tx_sdb)
+      })
+    },
+  }
+  let gen = sessions_actors::ActorsGen::new_with_store(host, hub_gen, "/", sessions_actors::ActorRunHandlers::stub(), Some(sdb))
+  let cloud = parity_cloud("ws1", "st1")
+  let no_preset = fn(_ : String, _ : Option[String]) -> Option[base_codec::Json] { None }
+  let pick_prof = fn(_ : String, _ : String, rt : String, _ : Option[String]) -> Result[station_drivers::Profile, sql_db::SqlError] {
+    Ok(station_drivers::Profile::default("cc", station_drivers::runtime_kind_from_str(rt), dir))
+  }
+  let mk = fn(wd : String) -> Bool { station_sys::mkdir_p(wd) }
+
+  // 1. U1 starts the thread -> pending_batches extracts slack:cl:U1 -> startTurnFor -> endTurn.
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(10,1,'message','100.1','person','U1','<@UBOT> ship it',1000)", []).is_ok(), "u1 msg")
+  debug_assert(db.run("INSERT INTO deliveries(session,thread,n) VALUES(?1,10,1)", [base_codec::json_str(key)]).is_ok(), "u1 deliv")
+  let b1 = match pending_batches(db, InboxNotices::new()) { Ok(bs) => bs; Err(e) => panic(e.message) }
+  let p1 = match b1[0].person { Some(p) => p; None => panic("batch 1 person missing") }
+  debug_assert(b1.length() == 1 && p1.ends_with("U1"), "batch 1 person ends with U1: " + p1)
+  gen.gen.counters.now = 1000.0
+  let by1 = base_codec::json_obj([("profile", base_codec::json_str("cc")), ("thread", base_codec::json_int(10)), ("person", base_codec::json_str(p1))])
+  debug_assert(gen.local_store_with_db(sdb, "startTurnFor", [base_codec::json_str("turn-u1"), base_codec::json_str(key), base_codec::json_str("message"), by1]).is_ok(), "startTurnFor U1")
+  debug_assert(db.run("DELETE FROM deliveries WHERE session=?1 AND thread=10 AND n=1", [base_codec::json_str(key)]).is_ok(), "consume u1")
+  gen.gen.counters.now = 1500.0
+  debug_assert(gen.local_store_with_db(sdb, "endTurn", [base_codec::json_str("turn-u1"), base_codec::json_str("completed"), base_codec::json_null()]).is_ok(), "endTurn U1")
+
+  // 2. U2 replies -> pending_batches extracts slack:cl:U2 -> startTurnFor records asker.
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(10,2,'message','101.1','person','U2','<@UBOT> and build android',2000)", []).is_ok(), "u2 msg")
+  debug_assert(db.run("INSERT INTO deliveries(session,thread,n) VALUES(?1,10,2)", [base_codec::json_str(key)]).is_ok(), "u2 deliv")
+  let b2 = match pending_batches(db, InboxNotices::new()) { Ok(bs) => bs; Err(e) => panic(e.message) }
+  let asker = match b2[0].person { Some(p) => p; None => panic("batch 2 person missing") }
+  debug_assert(b2.length() == 1 && asker != "U1" && asker.ends_with("U2"), "batch 2 person ends with U2: " + asker)
+  gen.gen.counters.now = 2000.0
+  let by2 = base_codec::json_obj([("profile", base_codec::json_str("cc")), ("thread", base_codec::json_int(10)), ("person", base_codec::json_str(asker))])
+  debug_assert(gen.local_store_with_db(sdb, "startTurnFor", [base_codec::json_str("turn-u2"), base_codec::json_str(key), base_codec::json_str("message"), by2]).is_ok(), "startTurnFor U2")
+  debug_assert(latest_turn_person(db, key) is Ok(Some(got_asker)) && got_asker == asker, "latest_turn_person is asker")
+
+  // 3. Local chat_create opens child for asker.
+  let a_android = match base_codec::json_parse("{\"for\":\"me\",\"key\":\"android\",\"text\":\"build android\",\"runtime\":\"claude\"}") { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(create_chat_in_db(db, dir, key, a_android, 2100L, parity_words(), cloud, no_preset, pick_prof, mk).is_ok(), "create android")
+  match db.first("SELECT s.created_by AS sby, t.created_by AS tby FROM opened_chats o JOIN sessions s ON s.key=o.child JOIN threads t ON t.home=o.child WHERE o.parent=?1 AND o.key='android'", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => debug_assert(text_column(r, "sby") == asker && text_column(r, "tby") == asker, "android created_by must be asker")
+    _ => panic("android child missing")
+  }
+
+  // 4. Remote chat_create penetrates top-level `peer_chat_send.pion` (`create_peer_chat_with`) and sends `createdBy == asker`.
+  let mut remote_created_by = ""
+  let remote_args = match base_codec::json_parse("{\"station\":\"st2\",\"for\":\"me\",\"key\":\"remote-android\",\"text\":\"build remote\",\"runtime\":\"claude\"}") { Ok(j) => j; Err(e) => panic(e) }
+  let done_ch : Channel[host_http::Headed] = Channel::new(1)
+  let tool_call = StationTool::{
+    name: "chat_create",
+    stop: host_runtime::CancelToken::new(),
+    data: dir,
+    assets: "",
+    session: key,
+    workspace: Some("ws1"),
+    plane: None,
+    upkeep: None,
+    xshare: None,
+    id: "1",
+    args: base_codec::json_stringify(remote_args),
+    done: host_http::Pending::headed(done_ch),
+  }
+  let peer_res = create_peer_chat_with(
+    tool_call,
+    cloud,
+    "ws1",
+    remote_args,
+    fn(_named : String) -> Result[String, String] { Ok("st2") },
+    fn(_preset : String) -> Option[base_codec::Json] { None },
+    fn(_station : String, body : base_codec::Json) -> Result[base_codec::Json, String] {
+      remote_created_by = field(body, "createdBy")
+      Ok(base_codec::json_obj([("session", base_codec::json_str("chat:r1")), ("link", base_codec::json_str("https://still.fail/chats/r1")), ("said", base_codec::json_bool(true))]))
+    },
+    fn(_there : PeerChatTarget, _from : base_codec::Json, _wd : String) -> Result[Unit, String] { Ok(()) },
+    2200L,
+  )
+  debug_assert(peer_res.is_ok(), "create_peer_chat_with ok")
+  debug_assert(remote_created_by == asker, "create_peer_chat_with must send createdBy=asker (" + asker + "), got " + remote_created_by)
+
+  // 5. Background turn continues with previous person (asker).
+  gen.gen.counters.now = 3000.0
+  debug_assert(gen.local_store_with_db(sdb, "startTurn", [base_codec::json_str("background-1"), base_codec::json_str(key), base_codec::json_str("background")]).is_ok(), "startTurn background")
+  let a_ios = match base_codec::json_parse("{\"for\":\"me\",\"key\":\"ios\",\"text\":\"build ios\",\"runtime\":\"claude\"}") { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(create_chat_in_db(db, dir, key, a_ios, 3100L, parity_words(), cloud, no_preset, pick_prof, mk).is_ok(), "create ios")
+  match db.first("SELECT t.created_by AS tby FROM opened_chats o JOIN threads t ON t.home=o.child WHERE o.parent=?1 AND o.key='ios'", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => debug_assert(text_column(r, "tby") == asker, "ios created_by stays asker")
+    _ => panic("ios child missing")
+  }
+
+  // 6. Automated job turn stores `system:auto` and is passed over by latest_turn_person.
+  gen.gen.counters.now = 4000.0
+  let by_job = base_codec::json_obj([("profile", base_codec::json_null()), ("person", base_codec::json_null()), ("thread", base_codec::json_null())])
+  debug_assert(gen.local_store_with_db(sdb, "startTurnFor", [base_codec::json_str("job-1"), base_codec::json_str(key), base_codec::json_str("job"), by_job]).is_ok(), "startTurnFor job")
+  match db.first("SELECT person FROM turns WHERE id='job-1'", []) {
+    Ok(Some(r)) => debug_assert(text_column(r, "person") == "system:auto", "job turn person must be system:auto, got " + text_column(r, "person"))
+    _ => panic("job-1 missing")
+  }
+  debug_assert(latest_turn_person(db, key) is Ok(Some(got_after_job)) && got_after_job == asker, "latest_turn_person skips system:auto")
+
+  // 7. Legacy NULL-person turn after asker is passed over.
+  gen.gen.counters.now = 5000.0
+  let by_old = base_codec::json_obj([("profile", base_codec::json_null()), ("person", base_codec::json_str("x")), ("thread", base_codec::json_null())])
+  debug_assert(gen.local_store_with_db(sdb, "startTurnFor", [base_codec::json_str("old-1"), base_codec::json_str(key), base_codec::json_str("input"), by_old]).is_ok(), "startTurnFor old-1")
+  debug_assert(db.run("UPDATE turns SET person=NULL WHERE id='old-1'", []).is_ok(), "null old-1")
+  debug_assert(latest_turn_person(db, key) is Ok(Some(got_after_null)) && got_after_null == asker, "latest_turn_person skips NULL")
+  let a_web = match base_codec::json_parse("{\"for\":\"me\",\"key\":\"web\",\"text\":\"build web\",\"runtime\":\"claude\"}") { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(create_chat_in_db(db, dir, key, a_web, 5100L, parity_words(), cloud, no_preset, pick_prof, mk).is_ok(), "create web")
+  match db.first("SELECT t.created_by AS tby FROM opened_chats o JOIN threads t ON t.home=o.child WHERE o.parent=?1 AND o.key='web'", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => debug_assert(text_column(r, "tby") == asker, "web created_by stays asker")
+    _ => panic("web child missing")
+  }
+
+  // 8. When all turns have NULL person, both local and remote chat_create fall back to starter (U1).
+  debug_assert(db.run("UPDATE turns SET person=NULL WHERE session_key=?1", [base_codec::json_str(key)]).is_ok(), "null all")
+  debug_assert(latest_turn_person(db, key) is Ok(None), "no turn person")
+  let a_fb = match base_codec::json_parse("{\"for\":\"me\",\"key\":\"fallback\",\"text\":\"fallback\",\"runtime\":\"claude\"}") { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(create_chat_in_db(db, dir, key, a_fb, 6100L, parity_words(), cloud, no_preset, pick_prof, mk).is_ok(), "create fallback")
+  match db.first("SELECT t.created_by AS tby FROM opened_chats o JOIN threads t ON t.home=o.child WHERE o.parent=?1 AND o.key='fallback'", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => debug_assert(text_column(r, "tby") == "U1", "fallback created_by must be starter U1, got " + text_column(r, "tby"))
+    _ => panic("fallback child missing")
+  }
+
+  db.close()
+  w7b_rm_dir(dir)
+}
+
+test "parity(chat-handover-history): MoveHandle::move_chat_group_with gates askHistory and threads no_history=true for history=without" {
+  let dir = w7b_tmp_dir("sched-history")
+  let ws_dir = dir + "/sessions/chat/c-hist/workspace"
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir ws")
+  let tr_dir = dir + "/transcripts/claude/" + ws_dir.replace("/", "-")
+  debug_assert(station_sys::mkdir_p(tr_dir), "mkdir tr")
+  let sb = StringBuilder::new()
+  for _ in 0..<20 { sb.write_string("{\"type\":\"user\",\"text\":\"a long history\"}\n") }
+  debug_assert(station_sys::write_file_atomic(tr_dir + "/c1.jsonl", sb.to_string().to_bytes()), "write transcript")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, wait_ms=1).is_ok(), "schema")
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,runtime_session_id) VALUES('chat:c-hist','stillfail','thread','claude','cc',?1,'t1',100,100,'w1','c1')",
+      [base_codec::json_str(ws_dir)],
+    ).is_ok(),
+    "insert session",
+  )
+  db.close()
+
+  let h = w7b_move_handle(dir)
+  let lang = parity_words()
+  let moved_state : Map[String, Bool] = Map::new()
+  let lent : Array[String] = []
+  let mut saw_no_history = false
+  let mut hand_calls = 0
+
+  // 1. ask_history=true with history="" refuses above 100 bytes without calling hand_group.
+  let refused = h.move_chat_group_with(
+    dir, "w1", "w1", "chat:c-hist", lang, true, "", 100.0, false, moved_state, lent,
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(_k : String) -> Result[host_upkeep::ChatLend, String] { Ok(host_upkeep::ChatLend::{ names: [], fresh: [], added: [] }) },
+    fn(_k : String, _l : host_upkeep::ChatLend) -> Unit { () },
+    fn(_k : String) -> Result[String, String] { Ok("") },
+    fn(_ks : Array[String], _sf : String, nh : Bool) -> Result[Unit, String] { hand_calls = hand_calls + 1; saw_no_history = nh; Ok(()) },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(_k : String) -> Unit { () },
+    fn(_ks : Array[String]) -> Unit { () },
+  )
+  debug_assert(refused.is_err() && hand_calls == 0, "askHistory must refuse large transcript before handing over")
+
+  // 2. history="without" succeeds and threads no_history=true into hand_group.
+  let ok_without = h.move_chat_group_with(
+    dir, "w1", "w1", "chat:c-hist", lang, true, "without", 100.0, false, moved_state, lent,
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(_k : String) -> Result[host_upkeep::ChatLend, String] { Ok(host_upkeep::ChatLend::{ names: [], fresh: [], added: [] }) },
+    fn(_k : String, _l : host_upkeep::ChatLend) -> Unit { () },
+    fn(_k : String) -> Result[String, String] { Ok("") },
+    fn(_ks : Array[String], _sf : String, nh : Bool) -> Result[Unit, String] { hand_calls = hand_calls + 1; saw_no_history = nh; Ok(()) },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(_k : String) -> Unit { () },
+    fn(_ks : Array[String]) -> Unit { () },
+  )
+  debug_assert(ok_without.is_ok() && hand_calls == 1 && saw_no_history, "history=without must thread no_history=true")
+
+  // 3. history="with" succeeds and threads no_history=false into hand_group.
+  let ok_with = h.move_chat_group_with(
+    dir, "w1", "w1", "chat:c-hist", lang, true, "with", 100.0, false, moved_state, lent,
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(_k : String) -> Result[host_upkeep::ChatLend, String] { Ok(host_upkeep::ChatLend::{ names: [], fresh: [], added: [] }) },
+    fn(_k : String, _l : host_upkeep::ChatLend) -> Unit { () },
+    fn(_k : String) -> Result[String, String] { Ok("") },
+    fn(_ks : Array[String], _sf : String, nh : Bool) -> Result[Unit, String] { hand_calls = hand_calls + 1; saw_no_history = nh; Ok(()) },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(_k : String) -> Unit { () },
+    fn(_ks : Array[String]) -> Unit { () },
+  )
+  debug_assert(ok_with.is_ok() && hand_calls == 2 && !saw_no_history, "history=with must thread no_history=false")
+
+  // 4. Real `Asked` (`move.back`) entry (`MoveHandle::asked_chat_back_with`) gates askHistory and threads no_history.
+  let mut back_hand_calls = 0
+  let mut back_no_history = false
+  let req_ask = base_codec::json_obj([("askHistory", base_codec::json_bool(true))])
+  let back_refused = h.asked_chat_back_with(
+    dir, "w1", "w1", "chat:c-hist", lang, req_ask, 100.0,
+    fn(_ks : Array[String], nh : Bool) -> Result[Unit, String] { back_hand_calls = back_hand_calls + 1; back_no_history = nh; Ok(()) },
+    fn(_k : String) -> Unit { () },
+  )
+  debug_assert(back_refused.is_err() && back_hand_calls == 0, "Asked move.back must refuse askHistory above limit")
+
+  let req_without = base_codec::json_obj([("askHistory", base_codec::json_bool(true)), ("history", base_codec::json_str("without"))])
+  let back_without = h.asked_chat_back_with(
+    dir, "w1", "w1", "chat:c-hist", lang, req_without, 100.0,
+    fn(_ks : Array[String], nh : Bool) -> Result[Unit, String] { back_hand_calls = back_hand_calls + 1; back_no_history = nh; Ok(()) },
+    fn(_k : String) -> Unit { () },
+  )
+  debug_assert(back_without.is_ok() && back_hand_calls == 1 && back_no_history, "Asked move.back history=without must thread no_history=true")
+
+  let req_with = base_codec::json_obj([("askHistory", base_codec::json_bool(true)), ("history", base_codec::json_str("with"))])
+  let back_with = h.asked_chat_back_with(
+    dir, "w1", "w1", "chat:c-hist", lang, req_with, 100.0,
+    fn(_ks : Array[String], nh : Bool) -> Result[Unit, String] { back_hand_calls = back_hand_calls + 1; back_no_history = nh; Ok(()) },
+    fn(_k : String) -> Unit { () },
+  )
+  debug_assert(back_with.is_ok() && back_hand_calls == 2 && !back_no_history, "Asked move.back history=with must thread no_history=false")
+
+  w7b_rm_dir(dir)
+}
+
+test "parity(conversation-handover): MoveHandle::hand_with + move_chat_group_with move group together, follow all member jobs, and deduplicate chats_in" {
+  let dir = w7b_tmp_dir("conv-handover-group")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, wait_ms=1).is_ok(), "schema")
+
+  let cl = "chat:cl-1"
+  let gpt = "chat:gpt-1"
+  let ws_cl = dir + "/sessions/chat/cl-1/workspace"
+  let ws_gpt = dir + "/sessions/chat/gpt-1/workspace"
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,conv) VALUES(?1,'stillfail','thread','claude','cc',?2,'t1',100,100,'w1',?1),(?3,'stillfail','thread','codex','cx',?4,'t2',200,200,'w1',?1)",
+      [base_codec::json_str(cl), base_codec::json_str(ws_cl), base_codec::json_str(gpt), base_codec::json_str(ws_gpt)],
+    ).is_ok(),
+    "sessions",
+  )
+  debug_assert(db.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at,home) VALUES(1,'chat','CHAT','conv-1',100,?1)", [base_codec::json_str(cl)]).is_ok(), "home thread")
+  debug_assert(station_store::join_thread(db, 1L, cl, "stillfail", 100L).is_ok(), "cl join")
+  debug_assert(station_store::join_thread(db, 1L, gpt, "stillfail", 200L).is_ok(), "gpt join")
+
+  // 1. Whole-station chats_in deduplicates the two-agent group to a single scheduled item.
+  let planned = chats_in(db, "w1", "w1")
+  debug_assert(planned.length() == 1 && planned[0] == cl, "chats_in must deduplicate group to [chat:cl-1], got " + planned.length().to_string())
+  db.close()
+
+  // 2. Top-level MoveHandle::hand_with resolves the full group [cl, gpt] and stops jobs for BOTH members.
+  let h = w7b_move_handle(dir)
+  let lang = parity_words()
+  let stopped_job_sessions : Array[String] = []
+  let mut handout_keys : Array[String] = []
+  let hand_res = h.hand_with(
+    dir, "st-a", "w1", lang, "st-b", "beta", "w1", cl,
+    fn(k : String) -> Array[String] { stopped_job_sessions.push(k); [k + "#j1"] },
+    fn(_ks : Array[String]) -> Unit { () },
+    fn(o : host_upkeep::HandOut, _hubs : Array[base_codec::Json]) -> Result[Unit, String] {
+      handout_keys = o.keys
+      Ok(())
+    },
+  )
+  debug_assert(hand_res.is_ok(), "hand_with ok")
+  debug_assert(handout_keys == [cl, gpt], "MoveHandle::hand_with must pass full group keys [cl, gpt]")
+  debug_assert(stopped_job_sessions == [cl, gpt], "MoveHandle::hand_with must stop jobs for both cl and gpt")
+
+  // 3. Top-level MoveHandle::move_chat_group_with marks both members moved, notifies unused shares for both,
+  // and passes BOTH members to follow_jobs_out (so gpt's kept job follows the group instead of stranding).
+  let moved_state : Map[String, Bool] = Map::new()
+  let lent : Array[String] = []
+  let told_unused_keys : Array[String] = []
+  let mut followed_keys : Array[String] = []
+  let grp_res = h.move_chat_group_with(
+    dir, "w1", "w1", cl, lang, false, "", host_upkeep::HISTORY_ASK_BYTES, false, moved_state, lent,
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(_k : String) -> Result[host_upkeep::ChatLend, String] { Ok(host_upkeep::ChatLend::{ names: [], fresh: [], added: [] }) },
+    fn(_k : String, _l : host_upkeep::ChatLend) -> Unit { () },
+    fn(_k : String) -> Result[String, String] { Ok("") },
+    fn(ks : Array[String], _sf : String, _nh : Bool) -> Result[Unit, String] {
+      debug_assert(ks == [cl, gpt], "hand_group receives [cl, gpt]")
+      Ok(())
+    },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(k : String) -> Unit { told_unused_keys.push(k) },
+    fn(ks : Array[String]) -> Unit { followed_keys = ks },
+  )
+  debug_assert(grp_res.is_ok(), "move_chat_group_with ok")
+  debug_assert(moved_state.get("chats " + cl) == Some(true) && moved_state.get("chats " + gpt) == Some(true), "both group members marked moved")
+  debug_assert(told_unused_keys == [cl, gpt], "told_unused called for both members")
+  debug_assert(followed_keys == [cl, gpt], "follow_jobs_out receives both group members")
+
+  // 4. kept_job_ids_for_sessions selects kept jobs belonging to ANY member in the group (including B when moving A),
+  // and `exclude` omits the primary job in `job + withNeeds` while still following sibling member jobs.
+  let job_entries : Array[(String, base_codec::Json)] = [
+    (cl + "#job-a", base_codec::json_obj([("kept", base_codec::json_obj([("id", base_codec::json_str("job-a"))]))])),
+    (gpt + "#job-b", base_codec::json_obj([("kept", base_codec::json_obj([("id", base_codec::json_str("job-b"))]))])),
+    ("chat:other#job-c", base_codec::json_obj([("kept", base_codec::json_obj([("id", base_codec::json_str("job-c"))]))])),
+  ]
+  let selected_jobs = kept_job_ids_for_sessions(job_entries, followed_keys)
+  debug_assert(selected_jobs.length() == 2 && selected_jobs[0] == cl + "#job-a" && selected_jobs[1] == gpt + "#job-b", "B's job follows A+B group, unrelated job excluded")
+  let sibling_only = kept_job_ids_for_sessions(job_entries, followed_keys, exclude=cl + "#job-a")
+  debug_assert(sibling_only.length() == 1 && sibling_only[0] == gpt + "#job-b", "job + withNeeds follows sibling member job while excluding primary job")
+
+  // 5. P1 #1 (return leg A -> B -> A): MoveHandle::finish_chat_back_with + follow_jobs_back_with
+  // releases lent accounts for BOTH members and restores moved jobs for BOTH members (not just selected key).
+  let carried_a = base_codec::json_obj([("session", base_codec::json_str(cl)), ("name", base_codec::json_str("job-a")), ("command", base_codec::json_str("echo a"))])
+  let carried_b = base_codec::json_obj([("session", base_codec::json_str(gpt)), ("name", base_codec::json_str("job-b")), ("command", base_codec::json_str("echo b"))])
+  debug_assert(host_upkeep::move_jobs_set_moved(dir, cl + "#job-a", carried_a, "st-b").is_ok(), "seed moved job-a")
+  debug_assert(host_upkeep::move_jobs_set_moved(dir, gpt + "#job-b", carried_b, "st-b").is_ok(), "seed moved job-b")
+  let lent_back_keys : Array[String] = []
+  let restored_back_jobs : Array[String] = []
+  let done_back : Array[base_codec::Json] = [named_item("chats", cl)]
+  h.finish_chat_back_with(
+    dir, cl,
+    fn(k : String) -> Unit { lent_back_keys.push(k) },
+    fn(ks : Array[String]) -> Unit {
+      h.follow_jobs_back_with(
+        dir, "st-b", ks, done_back,
+        fn(item_id : String) -> Result[Unit, String] { restored_back_jobs.push(item_id); Ok(()) },
+        fn(_c : base_codec::Json) -> Unit { () },
+      )
+    },
+  )
+  debug_assert(lent_back_keys == [cl, gpt], "move.back must call lent_back for both cl and gpt")
+  debug_assert(restored_back_jobs.length() == 2 && restored_back_jobs.contains(cl + "#job-a") && restored_back_jobs.contains(gpt + "#job-b"), "move.back must restore jobs for both cl and gpt")
+
+  // 6. P1 #2: When 2nd member's lend fails, 1st member's already-lent account is rolled back via undo_lend and hand_group never runs.
+  let undone : Array[String] = []
+  let mut hand_called_on_lend_err = 0
+  let lend_err = h.move_chat_group_with(
+    dir, "w1", "w1", cl, lang, false, "", host_upkeep::HISTORY_ASK_BYTES, true, Map::new(), [],
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(k : String) -> Result[host_upkeep::ChatLend, String] {
+      if k == cl { Ok(host_upkeep::ChatLend::{ names: ["acct-a"], fresh: ["share-a"], added: [] }) }
+      else { Err("share denied for gpt") }
+    },
+    fn(k : String, l : host_upkeep::ChatLend) -> Unit { undone.push(k + ":" + l.names.join(",")) },
+    fn(_k : String) -> Result[String, String] { Ok("") },
+    fn(_ks : Array[String], _sf : String, _nh : Bool) -> Result[Unit, String] { hand_called_on_lend_err = hand_called_on_lend_err + 1; Ok(()) },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(_k : String) -> Unit { () },
+    fn(_ks : Array[String]) -> Unit { () },
+  )
+  debug_assert(lend_err is Err(msg) && msg == "share denied for gpt", "2nd member lend failure must fail group move")
+  debug_assert(undone == [cl + ":acct-a"], "1st member lend must be undone when 2nd member lend fails")
+  debug_assert(hand_called_on_lend_err == 0, "hand_group must not start after lend failure")
+
+  // 7. P1 #3: When arriveStopped sees two group members missing DIFFERENT accounts, refuse before handover
+  // instead of silently dropping the 2nd need; when both miss the SAME account, allow with that stoppedFor.
+  let sf_a = base_codec::json_stringify(base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("claude:a1")), ("label", base_codec::json_str("A1"))]))
+  let sf_b = base_codec::json_stringify(base_codec::json_obj([("module", base_codec::json_str("accounts")), ("id", base_codec::json_str("codex:a2")), ("label", base_codec::json_str("A2"))]))
+  let mut hand_called_on_conflict = 0
+  let conflict_res = h.move_chat_group_with(
+    dir, "w1", "w1", cl, lang, false, "", host_upkeep::HISTORY_ASK_BYTES, false, Map::new(), [],
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(_k : String) -> Result[host_upkeep::ChatLend, String] { Ok(host_upkeep::ChatLend::{ names: [], fresh: [], added: [] }) },
+    fn(_k : String, _l : host_upkeep::ChatLend) -> Unit { () },
+    fn(k : String) -> Result[String, String] { if k == cl { Ok(sf_a) } else { Ok(sf_b) } },
+    fn(_ks : Array[String], _sf : String, _nh : Bool) -> Result[Unit, String] { hand_called_on_conflict = hand_called_on_conflict + 1; Ok(()) },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(_k : String) -> Unit { () },
+    fn(_ks : Array[String]) -> Unit { () },
+  )
+  debug_assert(conflict_res.is_err() && hand_called_on_conflict == 0, "conflicting missing accounts across group members must refuse before handover")
+
+  let mut saw_same_sf = ""
+  let same_res = h.move_chat_group_with(
+    dir, "w1", "w1", cl, lang, false, "", host_upkeep::HISTORY_ASK_BYTES, false, Map::new(), [],
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(_k : String) -> Result[host_upkeep::ChatLend, String] { Ok(host_upkeep::ChatLend::{ names: [], fresh: [], added: [] }) },
+    fn(_k : String, _l : host_upkeep::ChatLend) -> Unit { () },
+    fn(_k : String) -> Result[String, String] { Ok(sf_a) },
+    fn(_ks : Array[String], sf : String, _nh : Bool) -> Result[Unit, String] { saw_same_sf = sf; Ok(()) },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(_k : String) -> Unit { () },
+    fn(_ks : Array[String]) -> Unit { () },
+  )
+  debug_assert(same_res.is_ok() && saw_same_sf == sf_a, "identical missing account across group members is allowed with single stoppedFor")
+
+  // 8. R4 P1: Driving `job + withNeeds` directly via MoveHandle::move_single_job_with moves the group,
+  // records primary job A in `done`, and propagates sibling job B's target-station start refusal into outer `failures`
+  // (leaving B kept on source instead of silently discarding the failure).
+  debug_assert(host_upkeep::move_jobs_set_kept(dir, cl + "#job-a", carried_a).is_ok(), "seed kept job-a")
+  debug_assert(host_upkeep::move_jobs_set_kept(dir, gpt + "#job-b", carried_b).is_ok(), "seed kept job-b")
+  let job_done : Array[base_codec::Json] = []
+  let job_lent : Array[String] = []
+  let job_failures : Array[base_codec::Json] = []
+  let job_res = h.move_single_job_with(
+    dir, "w1", lang, "st-b", "w1", cl + "#job-a", true, job_done, job_lent, job_failures,
+    fn(_s : String) -> Array[base_codec::Json] { [] },
+    fn(_id : String) -> Result[Unit, String] { Ok(()) },
+    fn(_c : base_codec::Json) -> Unit { () },
+    fn(carried : base_codec::Json) -> Result[Unit, String] {
+      if field(carried, "session") == gpt { Err("target refused job-b") } else { Ok(()) }
+    },
+    fn(_k : String) -> Result[Unit, String] { Ok(()) },
+    fn(_k : String) -> Result[host_upkeep::ChatLend, String] { Ok(host_upkeep::ChatLend::{ names: [], fresh: [], added: [] }) },
+    fn(_k : String, _l : host_upkeep::ChatLend) -> Unit { () },
+    fn(ks : Array[String], _sf : String, _nh : Bool) -> Result[Unit, String] {
+      let db2 = match sql_db::Db::attach(dir + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      for k in ks {
+        let _ = db2.run("INSERT OR REPLACE INTO handed_over(session,station,at,ws) VALUES(?1,'st-b',500,'w1')", [base_codec::json_str(k)])
+      }
+      db2.close()
+      Ok(())
+    },
+    fn(_k : String) -> host_upkeep::HandEnd { host_upkeep::HandEnd::NotGone },
+    fn(_e : String) -> Unit { () },
+    fn(_k : String) -> Unit { () },
+  )
+  debug_assert(job_res is Null, "primary job-a succeeds")
+  let mut saw_a_done = false
+  for d in job_done {
+    if base_codec::json_stringify(d) == "\"jobs " + cl + "#job-a\"" { saw_a_done = true }
+  }
+  debug_assert(saw_a_done, "primary job-a must appear in done")
+  debug_assert(job_failures.length() == 1 && field(job_failures[0], "item") == "jobs " + gpt + "#job-b" && field(job_failures[0], "error") == "target refused job-b", "sibling job-b refusal must propagate into outer failures")
+  match host_upkeep::move_jobs_get(dir, gpt + "#job-b") {
+    Some(entry) => debug_assert(prop(entry, "kept") is Obj(_), "failed sibling job-b stays kept on source")
+    None => panic("failed sibling job-b entry missing")
+  }
+
+  w7b_rm_dir(dir)
+}

@@ -106,12 +106,12 @@ case "$PLATFORM" in
     sh "$SCRIPT_DIR/build-stillfail.sh" android "$LIB"
     check_syms "$BIN/llvm-nm" "$LIB" \
       invar_main stillfail_pion_main JNI_OnLoad Java_dev_invar_Native_start \
-      Java_dev_mbui_CoreHost_startAlone Java_dev_mbui_CoreHost_stopAlone Java_dev_mbui_CoreHost_running \
+      Java_dev_mbui_CoreHost_startAlone Java_dev_mbui_CoreHost_stopAlone Java_dev_mbui_CoreHost_acquireAlone Java_dev_mbui_CoreHost_releaseAlone Java_dev_mbui_CoreHost_running \
       Java_dev_mbui_AdbCore_send stillfail_host_android_core_start stillfail_host_android_core_stop \
       pion_stillfail_host_attach stillfail_host_android_init stillfail_host_android_data_dir \
       pion_sf_android_tell pion_core_runtime_start pion_core_secure_get pion_core_secure_take pion_core_secure_android_use \
       mb_core_start mb_core_send mb_core_stop mb_core_screen_ack mb_core_screen_ack_wait mb_core_route_media \
-      mb_post mb_host_run mb_host_web_auth mb_host_app_scheme mb_stream_route_take mb_stream_route_acks mb_stream_route_acks_wait \
+      mb_post mb_host_run mb_host_web_auth mb_host_web_auth_take_pending mb_host_app_scheme mb_stream_route_take mb_stream_route_acks mb_stream_route_acks_wait \
       bsh_start bsh_random
 
     "$NDK_CC" -O2 -fPIC -c "$RT_SRC" -o "$OUT_DIR/pion_rt.o"
@@ -127,10 +127,32 @@ case "$PLATFORM" in
       -L"$OUT_DIR" -lstillfail_shell -lEGL -lGLESv3 -landroid -llog -ljnigraphics -ldl -lz -lm
     "$BIN/llvm-nm" -D --defined-only "$OUT_DIR/libstillfail.so" | awk '{print $NF}' > "$OUT_DIR/dynsym.txt"
     for sym in JNI_OnLoad Java_dev_invar_Native_start invar_main Java_dev_mbui_CoreHost_startAlone \
-      Java_dev_mbui_CoreHost_stopAlone Java_dev_mbui_CoreHost_running Java_dev_mbui_AdbCore_send; do
+      Java_dev_mbui_CoreHost_stopAlone Java_dev_mbui_CoreHost_acquireAlone Java_dev_mbui_CoreHost_releaseAlone \
+      Java_dev_mbui_CoreHost_running Java_dev_mbui_AdbCore_send; do
       grep -qx "$sym" "$OUT_DIR/dynsym.txt" || { echo "check-native-host.sh: libstillfail.so does not export $sym" >&2; exit 1; }
     done
     "$BIN/llvm-strip" -o "$OUT_DIR/libstillfail.stripped.so" "$OUT_DIR/libstillfail.so"
+    # STILLFAIL_CORE=dual's own C as `packages/stillfail_host_dual` and android-pion.sh compile it (its warnings errors):
+    # the host's dispatch and the core's switch, and Hermes's android_core.c under its own names beside the Pion core,
+    # which defines none of the library's (each name once in the APK's library)
+    DUAL="$OUT_DIR/dual"
+    mkdir -p "$DUAL"
+    HH="$REPO_ROOT/client/hermes-host"
+    SH="$APP_DIR/packages/stillfail_host/native"
+    for src in "$APP_DIR/native/core_mode_switch.c" "$SH/stillfail_host_android.c" "$SH/stillfail_host_glue.c"; do
+      "$NDK_CC" -std=c11 -O2 -fPIC -Wall -Wextra -Werror -DPION_CORE_IN_PION_APP -DSTILLFAIL_CORE_DUAL -I"$HH" \
+        -I"$APP_DIR/native" -I"$APP_DIR/packages/core/native" -c "$src" -o "$DUAL/$(basename "$src" .c).o"
+    done
+    "$NDK_CC" -O2 -fPIC -Wall -Werror -DSTILLFAIL_CORE_DUAL -I"$HH" -I"$HH/engine" -c "$HH/android_core.c" \
+      -o "$DUAL/android_core.o"
+    "$BIN/llvm-nm" -g --defined-only "$DUAL/android_core.o" | awk '{print $NF}' | sort -u > "$DUAL/hermes.txt"
+    for sym in hermes_mb_core_start hermes_mb_core_send hermes_mb_core_stop hermes_android_start_alone hermes_android_adb_send; do
+      grep -qx "$sym" "$DUAL/hermes.txt" || { echo "check-native-host.sh: dual android_core.o does not define $sym" >&2; exit 1; }
+    done
+    { "$BIN/llvm-nm" -g --defined-only "$LIB" "$DUAL/core_mode_switch.o" "$DUAL/stillfail_host_android.o" \
+        "$DUAL/stillfail_host_glue.o" 2>/dev/null | awk 'NF >= 3 {print $NF}'; } | sort -u > "$DUAL/pion.txt"
+    clash="$(comm -12 "$DUAL/hermes.txt" "$DUAL/pion.txt")"
+    [ -z "$clash" ] || { echo "check-native-host.sh: dual android_core.o defines what the Pion core's library does: $clash" >&2; exit 1; }
     echo "OK: Android arm64 staticlib $(size_of "$LIB") B; JNI library linked with no undefined symbols:" \
       "$(size_of "$OUT_DIR/libstillfail.so") B ($(size_of "$OUT_DIR/libstillfail.stripped.so") B stripped)"
     ;;

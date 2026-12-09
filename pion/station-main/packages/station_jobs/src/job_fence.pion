@@ -1,0 +1,861 @@
+// A job's memory fenced by the kernel (Linux, cgroup v2), as station/src/jobs/linux-cgroup.ts does it: the job's
+// shell run under a leader that raises its oom_score_adj and runs `systemd-run --user --scope … -- <the job's shell>`,
+// the job's shell run here instead where the scope could not be made. The pgid stays the leader's. Every job's scope
+// is in one slice of the user manager (JOBS_SLICE) whose MemoryMax is all the jobs' ceiling together, where the slice
+// holds it; each scope by itself where it does not. The arguments are Node's byte for byte, the probe
+// (`probe_job_fence`) its `probeFence` over what a host gives it to look and run with (`JobFenceIo`).
+
+/// The oom_score_adj a job's processes start with (memory.ts OOM_FIRST).
+pub let JOB_OOM_SCORE : Int = 500
+
+/// linux-cgroup.ts FENCE: $0..$3 the job shell's own, $4 its script, $5 the marker, $6 the killed note, then the
+/// fence's argv.
+pub let JOB_FENCE : String = "{ echo 500 >/proc/self/oom_score_adj; } 2>/dev/null\n" +
+"n=$0 c=$1 e=$2 l=$3 i=$4 m=$5 k=$6\n" +
+"shift 6\n" +
+"\"$@\" /bin/sh -c ': >\"$0\" && exec \"$@\"' \"$m\" /bin/sh -c \"$i\" \"$n\" \"$c\" \"$e\" \"$l\"\n" +
+"code=$?\n" +
+"if [ -e \"$m\" ]; then rm -f \"$m\"; if [ ! -e \"$e\" ]; then if [ \"$code\" = 137 ]; then printf '%s\\n' \"$k\" >>\"$l\"; fi; printf '%s' \"$code\" >\"$e.tmp\" && mv -f \"$e.tmp\" \"$e\"; fi; exit \"$code\"; fi\n" +
+"exec /bin/sh -c \"$i\" \"$n\" \"$c\" \"$e\" \"$l\""
+
+/// linux-cgroup.ts LIMIT_ALIGN: the kernel keeps memory.max and memory.high in whole pages (4, 16 or 64 KiB).
+pub let JOB_LIMIT_ALIGN : Int64 = 65536L
+
+fn limit_aligned(bytes : Int64) -> Int64 {
+  bytes - bytes % JOB_LIMIT_ALIGN
+}
+
+/// linux-cgroup.ts JOBS_SLICE: the slice of the station's user manager every fenced job's scope is in.
+pub let JOBS_SLICE : String = "stillfail-jobs.slice"
+
+/// linux-cgroup.ts PROBE_SCRIPT: the probe scope's own cgroup's memory.max.
+pub let JOB_PROBE_SCRIPT : String = "cat \"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.max\""
+
+/// linux-cgroup.ts SLICE_PROBE_SCRIPT: the probe scope's own memory.max, then that of the cgroup it is in.
+pub let JOB_SLICE_PROBE_SCRIPT : String = "d=\"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)\"; cat \"$d/memory.max\" \"${d%/*}/memory.max\""
+
+/// A probe scope's own cpu.max, as it reads with CPUQuota=100%: "100000 100000" where the cpu controller is delegated.
+pub let JOB_CPU_PROBE_SCRIPT : String = "cat \"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cpu.max\""
+
+/// The least memory ceiling a job may ask for itself: 64 MiB (sessions_remote's `TASK_MEMORY_LEAST`, which refuses
+/// a task asking less).
+pub let JOB_MEMORY_LEAST : Int64 = 67108864L
+
+/// The least CPUQuota a job is given, in percent of one core (systemd takes less, but a job then hardly runs).
+pub let JOB_CPU_QUOTA_LEAST : Int = 10
+
+/// How long a probe's command may take before the station runs jobs without it (linux-cgroup.ts PROBE_MS).
+pub let JOB_PROBE_MS : Int = 5000
+
+/// A job's memory limits: `high` none where swap cannot hold what lies between it and `max`.
+pub struct JobMemoryLimits {
+  pub max : Int64
+  pub high : Option[Int64]
+}
+
+fn parse_bytes(s : String) -> Option[Int64] {
+  let t = station_common::trim_ascii(s)
+  let b = t.to_bytes()
+  if b.length() == 0 || b.length() > 15 {
+    return None
+  }
+  let mut n : Int64 = 0.to_int64()
+  for i in 0..<b.length() {
+    let d = b[i].to_int()
+    if !station_common::is_ascii_digit(d) {
+      return None
+    }
+    n = n * 10.to_int64() + (d - 0x30).to_int64()
+  }
+  Some(n)
+}
+
+/// linux-cgroup.ts machineLeaves: all of the machine but max(4 GiB, a quarter of it), 1 GiB at least, in whole pages.
+fn machine_leaves(total : Int64) -> Int64 {
+  let gib : Int64 = 1073741824L
+  let quarter = total / 4L
+  let keep = if quarter > gib * 4L { quarter } else { gib * 4L }
+  let left = total - keep
+  limit_aligned(if left > gib { left } else { gib })
+}
+
+/// linux-cgroup.ts jobsLimit: all the jobs' ceiling together (the slice's MemoryMax): what the machine leaves, never
+/// under one job's own `job_max`. `asked`: STILLFAIL_JOBS_MEMORY_LIMIT_BYTES ("" when unset; "0": none), taken as it
+/// is.
+pub fn jobs_memory_limit(total : Int64, asked : String, job_max : Int64) -> Option[Int64] {
+  match parse_bytes(asked) {
+    Some(n) => if n == 0L { None } else { Some(n) }
+    None => {
+      let left = machine_leaves(total)
+      Some(if left > job_max { left } else { job_max })
+    }
+  }
+}
+
+/// linux-cgroup.ts memoryLimits: what leaves the machine max(4 GiB, a quarter), 1 GiB at least, in whole pages;
+/// MemoryHigh at 85% of it only where `swap_bytes` holds the rest. `asked`: STILLFAIL_JOB_MEMORY_LIMIT_BYTES ("" when
+/// unset; "0": none), taken as it is.
+pub fn job_memory_limits(total : Int64, asked : String, swap_bytes : Int64) -> Option[JobMemoryLimits] {
+  let max = match parse_bytes(asked) {
+    Some(n) => {
+      if n == 0.to_int64() {
+        return None
+      }
+      n
+    }
+    None => machine_leaves(total)
+  }
+  let high = limit_aligned(max * 85.to_int64() / 100.to_int64())
+  Some(JobMemoryLimits::{
+    max: max,
+    high: if high > 0.to_int64() && swap_bytes >= max - high { Some(high) } else { None },
+  })
+}
+
+/// linux-cgroup.ts scopeArgv: in JOBS_SLICE where `sliced`; with CPUQuota=`cpu_quota`% where given (the Pion
+/// station's own, `job_fence_for`).
+pub fn job_scope_argv(systemd_run : String, limits : JobMemoryLimits, sliced : Bool = false, cpu_quota : Option[Int] = None) -> Array[String] {
+  let argv = [systemd_run, "--user", "--scope", "--quiet", "--collect"]
+  if sliced {
+    argv.push("--slice=" + JOBS_SLICE)
+  }
+  argv.push("-p")
+  argv.push("MemoryMax=" + limits.max.to_string())
+  match limits.high {
+    Some(h) => {
+      argv.push("-p")
+      argv.push("MemoryHigh=" + h.to_string())
+    }
+    None => ()
+  }
+  match cpu_quota {
+    Some(q) => {
+      argv.push("-p")
+      argv.push("CPUQuota=" + q.to_string() + "%")
+    }
+    None => ()
+  }
+  argv.push("-p")
+  argv.push("OOMPolicy=kill")
+  argv.push("--")
+  argv
+}
+
+/// linux-cgroup.ts sliceArgs: systemctl's arguments that set all the jobs' ceiling together.
+pub fn job_slice_args(total : Int64) -> Array[String] {
+  ["--user", "set-property", "--runtime", JOBS_SLICE, "MemoryMax=" + total.to_string()]
+}
+
+fn mib_rounded(bytes : Int64) -> String {
+  ((bytes + 524288L) / 1048576L).to_string()
+}
+
+/// linux-cgroup.ts killedNote: at the job's own ceiling, or (`total`) at all the jobs' together.
+pub fn job_killed_note(limits : JobMemoryLimits, total : Option[Int64] = None) -> String {
+  let own = "[still.fail] killed (SIGKILL), most likely by the kernel at this job's memory ceiling of " + mib_rounded(limits.max) + " MiB"
+  match total {
+    Some(t) => own + " or at all jobs' together of " + mib_rounded(t) + " MiB"
+    None => own
+  }
+}
+
+/// linux-cgroup.ts fencedShell: `lasting_job_args`' arguments under the fence `argv`, its marker at `marker`.
+pub fn fenced_job_args(base : Array[String], argv : Array[String], marker : String, note : String) -> Array[String] {
+  let out = ["-c", JOB_FENCE, base[2], base[3], base[4], base[5], base[1], marker, note]
+  for a in argv {
+    out.push(a)
+  }
+  out
+}
+
+/// linux-cgroup.ts Fence: systemd-run and its arguments up to and including `--`. `total`: all the jobs' ceiling
+/// together, their scopes in JOBS_SLICE; none: each scope by itself. `cpu_most`: the most CPUQuota a job may be given
+/// here (all the machine's cores, in percent of one), 0 where the scope takes none (`JobFenceProbe::cpu_why`).
+pub struct JobFence {
+  pub argv : Array[String]
+  pub limits : JobMemoryLimits
+  pub total : Option[Int64]
+  pub cpu_most : Int
+}
+
+/// What one job asks for itself within the station's fence (its task's `cpus` and `memoryMaxBytes`, a small task's
+/// one core): CPUQuota in percent of one core, MemoryMax in bytes; none of either, the station's.
+pub struct JobResourceLimits {
+  pub cpu_quota_percent : Option[Int]
+  pub memory_max_bytes : Option[Int64]
+}
+
+/// What a task of `queue` (`node.newJob`'s: its `cpus`, `memoryMaxBytes` and `small`) asks of the machine: its
+/// cores in percent of one (a small task's one), its memory ceiling; none where it asks nothing.
+pub fn job_asks(queue : base_codec::Json) -> Option[JobResourceLimits] {
+  let cpus = match base_codec::json_get(queue, "cpus") {
+    Some(Num(n, _)) if n >= 1.0 && n <= 1024.0 => Some(n.to_int() * 100)
+    _ => if station_common::json_bool_field(queue, "small").unwrap_or(false) { Some(100) } else { None }
+  }
+  let memory = match base_codec::json_get(queue, "memoryMaxBytes") {
+    Some(Num(n, _)) if n >= JOB_MEMORY_LEAST.to_double() && n <= 9007199254740991.0 => Some(n.to_int64())
+    _ => None
+  }
+  if cpus is None && memory is None { None } else { Some(JobResourceLimits::{ cpu_quota_percent: cpus, memory_max_bytes: memory }) }
+}
+
+/// One job's own fence: the station's with what the job asked within it, never above it. Its MemoryMax at most the
+/// station's job ceiling, in whole pages (JOB_MEMORY_LEAST at least), its MemoryHigh 85% of that where the station's has one (swap
+/// holds the rest of the larger, so of this too); its CPUQuota between JOB_CPU_QUOTA_LEAST and `cpu_most`, none where
+/// the scope takes none. Asking nothing is the station's fence as it is.
+pub fn job_fence_for(fence : JobFence, own : JobResourceLimits) -> JobFence {
+  let max = match own.memory_max_bytes {
+    Some(asked) => {
+      let a = limit_aligned(asked)
+      if a < JOB_MEMORY_LEAST { JOB_MEMORY_LEAST } else if a > fence.limits.max { fence.limits.max } else { a }
+    }
+    None => fence.limits.max
+  }
+  let high = match fence.limits.high {
+    Some(h) => {
+      let own_high = limit_aligned(max * 85L / 100L)
+      if max == fence.limits.max { Some(h) } else if own_high > 0L { Some(own_high) } else { None }
+    }
+    None => None
+  }
+  let cpu = match own.cpu_quota_percent {
+    Some(q) if fence.cpu_most > 0 => Some(if q < JOB_CPU_QUOTA_LEAST { JOB_CPU_QUOTA_LEAST } else if q > fence.cpu_most { fence.cpu_most } else { q })
+    _ => None
+  }
+  if cpu is None && max == fence.limits.max {
+    return fence
+  }
+  let limits = JobMemoryLimits::{ max: max, high: high }
+  JobFence::{ ..fence, argv: job_scope_argv(fence.argv[0], limits, sliced=fence.total is Some(_), cpu_quota=cpu), limits: limits }
+}
+
+/// A lasting job's shell arguments (`lasting_job_args`) under `fence` where there is one, its marker beside its exit
+/// file (jobs.ts `scopeFile`).
+pub fn lasting_job_args_under(fence : Option[JobFence], command : String, exit_path : String, log_path : String) -> Array[String] {
+  let base = lasting_job_args(command, exit_path, log_path)
+  match fence {
+    Some(f) => fenced_job_args(base, f.argv, exit_path + ".scope", job_killed_note(f.limits, f.total))
+    None => base
+  }
+}
+
+/// linux-cgroup.ts ProbeIo: what a host gives the probe to look and run with. `env`: a variable's value ("" when
+/// unset). `run`: a command's standard output; an error when it fails or takes over JOB_PROBE_MS.
+pub struct JobFenceIo {
+  pub os : String
+  /// The machine's online CPUs (`online_cpus`); 0 where they cannot be read.
+  pub cores : () -> Int
+  pub env : (String) -> String
+  pub total : () -> Int64
+  pub swap_bytes : () -> Int64
+  pub find : (String) -> Option[String]
+  pub run : (Array[String]) -> Result[String, String]
+}
+
+/// What the probe found: the fence, or `why` there is none; `alone`: why the fenced jobs are not under one ceiling
+/// together ("" when they are, or when they are not fenced at all); `cpu_why`: why a fenced job is given no
+/// CPUQuota ("" when it is, or when there is no fence).
+pub struct JobFenceProbe {
+  pub fence : Option[JobFence]
+  pub why : String
+  pub alone : String
+  pub cpu_why : String
+}
+
+/// How many CPUs /sys/devices/system/cpu/online says (its ranges, "0-7" or "0-3,6"); 0 where it says none.
+pub fn online_cpus(said : String) -> Int {
+  let mut n = 0
+  for part in station_common::trim_ascii(said).split(",") {
+    let ends = part.split("-")
+    let first = parse_bytes(ends[0])
+    let last = if ends.length() == 2 { parse_bytes(ends[1]) } else if ends.length() == 1 { first } else { None }
+    match (first, last) {
+      (Some(a), Some(b)) if b >= a && b - a < 65536L => n = n + (b - a).to_int() + 1
+      _ => return 0
+    }
+  }
+  n
+}
+
+// Whether a job's scope here takes CPUQuota: "" where a probe scope given 100% reads it back as its cpu.max, else why
+// not (jobs then run with their memory fenced alone).
+fn probe_cpu(io : JobFenceIo, fence : JobFence) -> String {
+  if fence.cpu_most < 100 {
+    return "the machine's CPUs not read"
+  }
+  let argv = job_scope_argv(fence.argv[0], fence.limits, sliced=fence.total is Some(_), cpu_quota=Some(100))
+  match (io.run)(with_arguments(argv, ["/bin/sh", "-c", JOB_CPU_PROBE_SCRIPT])) {
+    Ok(said) => {
+      let t = station_common::trim_ascii(said)
+      if t == "100000 100000" { "" } else { "cpu controller not delegated (cpu.max " + (if t == "" { "missing" } else { first_line(t, 40) }) + ")" }
+    }
+    Err(e) => "no CPUQuota: " + first_line(e, 200)
+  }
+}
+
+// The probe's fence with whether its jobs may be given CPUQuota (`probe_cpu`).
+fn with_cpu(io : JobFenceIo, fence : JobFence, alone : String) -> JobFenceProbe {
+  let cpu_why = probe_cpu(io, fence)
+  JobFenceProbe::{ fence: Some(JobFence::{ ..fence, cpu_most: if cpu_why == "" { fence.cpu_most } else { 0 } }), why: "", alone: alone, cpu_why: cpu_why }
+}
+
+/// A value's bytes in /proc/meminfo (`key`: "MemTotal", "SwapTotal"); 0 where it is not said.
+pub fn meminfo_bytes(info : String, key : String) -> Int64 {
+  for line in info.split("\n") {
+    if !station_common::str_has_prefix(line, key + ":") {
+      continue
+    }
+    let rest = station_common::trim_ascii(station_common::slice_bytes_str(line.to_bytes(), key.length() + 1, line.length()))
+    if !station_common::str_has_suffix(rest, " kB") {
+      return 0L
+    }
+    return match parse_bytes(station_common::slice_bytes_str(rest.to_bytes(), 0, rest.length() - 3)) {
+      Some(kb) => kb * 1024L
+      None => 0L
+    }
+  }
+  0L
+}
+
+// Whether a memory.max the kernel said is `asked` as it keeps it (rounded down to its page).
+fn limit_kept(said : String, asked : Int64) -> Bool {
+  match parse_bytes(said) {
+    Some(got) => got > 0L && got <= asked && asked - got < JOB_LIMIT_ALIGN
+    None => false
+  }
+}
+
+fn first_line(text : String, most : Int) -> String {
+  let line = text.split("\n")[0]
+  if line.length() > most { station_common::slice_bytes_str(line.to_bytes(), 0, most) } else { line }
+}
+
+// What a probe's command said, word by word.
+fn said_words(said : String) -> Array[String] {
+  let out : Array[String] = []
+  for line in said.split("\n") {
+    for word in line.split(" ") {
+      let w = station_common::trim_ascii(word)
+      if w != "" {
+        out.push(w)
+      }
+    }
+  }
+  out
+}
+
+fn with_arguments(argv : Array[String], more : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for a in argv {
+    out.push(a)
+  }
+  for a in more {
+    out.push(a)
+  }
+  out
+}
+
+// linux-cgroup.ts probeSliced: the slice's MemoryMax set, and read back by a probe scope in it beside its own.
+fn probe_sliced(io : JobFenceIo, systemd_run : String, limits : JobMemoryLimits) -> Result[JobFence, String] {
+  let total = match jobs_memory_limit((io.total)(), (io.env)("STILLFAIL_JOBS_MEMORY_LIMIT_BYTES"), limits.max) {
+    Some(t) => t
+    None => return Err("STILLFAIL_JOBS_MEMORY_LIMIT_BYTES=0")
+  }
+  let systemctl = match (io.find)("systemctl") {
+    Some(p) => p
+    None => return Err("no systemctl")
+  }
+  let argv = job_scope_argv(systemd_run, limits, sliced=true)
+  match (io.run)(with_arguments([systemctl], job_slice_args(total))) {
+    Ok(_) => ()
+    Err(e) => return Err(first_line(e, 200))
+  }
+  let said = match (io.run)(with_arguments(argv, ["/bin/sh", "-c", JOB_SLICE_PROBE_SCRIPT])) {
+    Ok(s) => s
+    Err(e) => return Err(first_line(e, 200))
+  }
+  let words = said_words(said)
+  if words.length() < 2 || !limit_kept(words[0], limits.max) || !limit_kept(words[1], total) {
+    let told = words.join(" ")
+    return Err("the slice's memory.max not as set (" + (if told == "" { "missing" } else { first_line(told, 80) }) + ")")
+  }
+  Ok(JobFence::{ argv: argv, limits: limits, total: Some(total), cpu_most: (io.cores)() * 100 })
+}
+
+fn no_fence(why : String) -> JobFenceProbe {
+  JobFenceProbe::{ fence: None, why: why, alone: "", cpu_why: "" }
+}
+
+/// linux-cgroup.ts probeFence: whether jobs are fenced here, and how. The slice is tried first: where it holds, its
+/// probe scope has said all the other would.
+pub fn probe_job_fence(io : JobFenceIo) -> JobFenceProbe {
+  if io.os != "linux" {
+    return no_fence("not Linux")
+  }
+  if (io.env)("STILLFAIL_JOB_CGROUP") == "0" {
+    return no_fence("STILLFAIL_JOB_CGROUP=0")
+  }
+  let limits = match job_memory_limits((io.total)(), (io.env)("STILLFAIL_JOB_MEMORY_LIMIT_BYTES"), (io.swap_bytes)()) {
+    Some(l) => l
+    None => return no_fence("STILLFAIL_JOB_MEMORY_LIMIT_BYTES=0")
+  }
+  let systemd_run = match (io.find)("systemd-run") {
+    Some(p) => p
+    None => return no_fence("no systemd-run")
+  }
+  let alone = match probe_sliced(io, systemd_run, limits) {
+    Ok(fence) => return with_cpu(io, fence, "")
+    Err(why) => why
+  }
+  let argv = job_scope_argv(systemd_run, limits)
+  let said = match (io.run)(with_arguments(argv, ["/bin/sh", "-c", JOB_PROBE_SCRIPT])) {
+    Ok(s) => station_common::trim_ascii(s)
+    Err(e) => return no_fence("no user scope: " + first_line(e, 200))
+  }
+  if !limit_kept(said, limits.max) {
+    return no_fence("memory controller not delegated (memory.max " + (if said == "" { "missing" } else { first_line(said, 40) }) + ")")
+  }
+  with_cpu(io, JobFence::{ argv: argv, limits: limits, total: None, cpu_most: (io.cores)() * 100 }, alone)
+}
+
+/// linux-cgroup.ts lowerOomScore: the process's oom_score_adj (`said`, as /proc/self/oom_score_adj reads) lowered from
+/// above 0 to 0, else to its manager's floor 100 (an unprivileged process may lower it only that far); never raised,
+/// none taken quietly. What it is after; none where it could not be read.
+pub fn lower_oom_score(said : String, write : (String) -> Bool) -> Option[Int] {
+  let t = station_common::trim_ascii(said)
+  let negative = station_common::str_has_prefix(t, "-")
+  let digits = if negative { station_common::slice_bytes_str(t.to_bytes(), 1, t.length()) } else { t }
+  let now = match parse_bytes(digits) {
+    Some(n) => if negative { 0 - n.to_int() } else { n.to_int() }
+    None => return None
+  }
+  if now <= 0 {
+    return Some(now)
+  }
+  for to in [0, 100] {
+    if to >= now {
+      continue
+    }
+    if write(to.to_string()) {
+      return Some(to)
+    }
+  }
+  Some(now)
+}
+
+test "job memory limits follow the Node station's" {
+  let gib : Int64 = 1073741824L
+  let swap : Int64 = gib * 8.to_int64()
+  match job_memory_limits(gib * 16.to_int64(), "", swap) {
+    Some(l) => {
+      if l.max != gib * 12.to_int64() {
+        panic("16 GiB: 12 GiB")
+      }
+      if l.high != Some(limit_aligned(gib * 12.to_int64() * 85.to_int64() / 100.to_int64())) {
+        panic("high 85%")
+      }
+    }
+    None => panic("limits")
+  }
+  match job_memory_limits(gib * 16.to_int64(), "", gib) {
+    Some(l) => if l.high is Some(_) { panic("no high without swap for the rest") }
+    None => panic("limits")
+  }
+  match job_memory_limits(gib * 2.to_int64(), "", 0L) {
+    Some(l) => {
+      if l.max != gib || l.high is Some(_) {
+        panic("1 GiB at least, no high without swap")
+      }
+    }
+    None => panic("limits")
+  }
+  match job_memory_limits(22561415168L, "", swap) {
+    Some(l) => {
+      if l.max != 16921061376L - 16921061376L % 65536L || l.max % 65536L != 0L {
+        panic("whole pages: " + l.max.to_string())
+      }
+    }
+    None => panic("limits")
+  }
+  match job_memory_limits(gib * 16.to_int64(), "2000000000", swap) {
+    Some(l) => if l.max != 2000000000L || l.high != Some(1699938304L) { panic("override as it is, high in whole pages") }
+    None => panic("limits")
+  }
+  if job_memory_limits(gib, "0", swap) is Some(_) {
+    panic("0: none")
+  }
+  match job_memory_limits(gib * 16.to_int64(), "2G", swap) {
+    Some(l) => if l.max != gib * 12.to_int64() { panic("bad override not taken") }
+    None => panic("limits")
+  }
+}
+
+test "fenced job args are the Node station's" {
+  let limits = JobMemoryLimits::{ max: 314572800L, high: None }
+  let argv = job_scope_argv("/usr/bin/systemd-run", limits)
+  let want = ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemoryMax=314572800", "-p", "OOMPolicy=kill", "--"]
+  if argv.length() != want.length() {
+    panic("argv length")
+  }
+  for i in 0..<want.length() {
+    if argv[i] != want[i] {
+      panic("argv " + argv[i])
+    }
+  }
+  let note = job_killed_note(limits)
+  if note != "[still.fail] killed (SIGKILL), most likely by the kernel at this job's memory ceiling of 300 MiB" {
+    panic(note)
+  }
+  let base = lasting_job_args("make", "/e", "/l")
+  let args = fenced_job_args(base, argv, "/e.scope", note)
+  if args[0] != "-c" || args[1] != JOB_FENCE || args[2] != JOB_COMMAND_NAME || args[3] != "make" || args[4] != "/e" || args[5] != "/l" {
+    panic("job shell's words")
+  }
+  if args[6] != base[1] || args[7] != "/e.scope" || args[8] != note || args[9] != "/usr/bin/systemd-run" || args.length() != 9 + want.length() {
+    panic("fence's words")
+  }
+}
+
+test "all the jobs' ceiling together follows the Node station's" {
+  let gib : Int64 = 1073741824L
+  if jobs_memory_limit(gib * 16L, "", gib * 12L) != Some(gib * 12L) || jobs_memory_limit(gib * 16L, "", gib) != Some(gib * 12L) {
+    panic("what the machine leaves")
+  }
+  if jobs_memory_limit(gib * 16L, "", gib * 14L) != Some(gib * 14L) {
+    panic("never under one job's own")
+  }
+  if jobs_memory_limit(gib * 16L, "300000000", gib) != Some(300000000L) || jobs_memory_limit(gib * 16L, "0", gib) is Some(_) {
+    panic("override as it is, 0 none")
+  }
+  if jobs_memory_limit(gib * 16L, "2G", gib) != Some(gib * 12L) {
+    panic("bad override not taken")
+  }
+  let limits = JobMemoryLimits::{ max: 100L, high: None }
+  if job_scope_argv("/sr", limits, sliced=true).join(" ") != "/sr --user --scope --quiet --collect --slice=stillfail-jobs.slice -p MemoryMax=100 -p OOMPolicy=kill --" {
+    panic("sliced argv")
+  }
+  if job_slice_args(300000000L).join(" ") != "--user set-property --runtime stillfail-jobs.slice MemoryMax=300000000" {
+    panic("slice args")
+  }
+  let note = job_killed_note(JobMemoryLimits::{ max: gib, high: None }, total=Some(gib * 3L))
+  if note != "[still.fail] killed (SIGKILL), most likely by the kernel at this job's memory ceiling of 1024 MiB or at all jobs' together of 3072 MiB" {
+    panic(note)
+  }
+}
+
+// A machine of 16 GiB and 8 GiB of swap whose user manager does all it is asked: the slice's memory.max reads back
+// `slice` ("": as set), the probe scope's own `own` ("": as asked). `fails`: the program (and, for systemd-run, only
+// in the slice) that fails.
+fn fence_test_io(asked : Array[Array[String]], env : Map[String, String], slice : String, own : String, fails : String, without : String) -> JobFenceIo {
+  let set : Array[String] = ["max"]
+  JobFenceIo::{
+    os: "linux",
+    cores: fn() -> Int { 8 },
+    env: fn(name : String) -> String { env.get(name).unwrap_or("") },
+    total: fn() -> Int64 { 17179869184L },
+    swap_bytes: fn() -> Int64 { 8589934592L },
+    find: fn(name : String) -> Option[String] { if name == without { None } else { Some("/usr/bin/" + name) } },
+    run: fn(argv : Array[String]) -> Result[String, String] {
+      asked.push(argv)
+      let sliced = argv.contains("--slice=" + JOBS_SLICE)
+      if argv[0] == "/usr/bin/systemctl" {
+        if fails == "systemctl" {
+          return Err("Failed: systemctl\nmore")
+        }
+        set[0] = argv[argv.length() - 1].replace("MemoryMax=", "")
+        return Ok("")
+      }
+      if fails == "systemd-run" && sliced {
+        return Err("Failed: systemd-run\nmore")
+      }
+      if fails == "all" {
+        return Err("Failed to connect to user scope bus via local transport")
+      }
+      if argv[argv.length() - 1] == JOB_CPU_PROBE_SCRIPT {
+        return if fails == "cpu run" { Err("Unknown assignment: CPUQuota=100%\nmore") } else if fails == "cpu" || !argv.contains("CPUQuota=100%") { Ok("max 100000\n") } else { Ok("100000 100000\n") }
+      }
+      let mut mine = own
+      if mine == "" {
+        for a in argv {
+          if a.starts_with("MemoryMax=") {
+            mine = a.replace("MemoryMax=", "")
+          }
+        }
+      }
+      if argv[argv.length() - 1] == JOB_SLICE_PROBE_SCRIPT {
+        Ok(mine + "\n" + (if slice == "" { set[0] } else { slice }) + "\n")
+      } else {
+        Ok(mine + "\n")
+      }
+    },
+  }
+}
+
+test "the probe fences in the slice, and falls back to each job's own scope" {
+  let gib : Int64 = 1073741824L
+  let asked : Array[Array[String]] = []
+  let p = probe_job_fence(fence_test_io(asked, Map::new(), "", "", "", ""))
+  match p.fence {
+    Some(f) => {
+      if f.total != Some(gib * 12L) || f.limits.max != gib * 12L || !f.argv.contains("--slice=stillfail-jobs.slice") || p.alone != "" {
+        panic("in the slice")
+      }
+      if asked.length() != 3 || asked[0].join(" ") != "/usr/bin/systemctl --user set-property --runtime stillfail-jobs.slice MemoryMax=12884901888" {
+        panic("the slice's ceiling set first")
+      }
+      if asked[1][asked[1].length() - 1] != JOB_SLICE_PROBE_SCRIPT || asked[1][0] != "/usr/bin/systemd-run" {
+        panic("the probe scope in the slice")
+      }
+      for a in asked[0] {
+        if a.contains("MemoryHigh") {
+          panic("no MemoryHigh on the slice")
+        }
+      }
+    }
+    None => panic("fenced: " + p.why)
+  }
+  let env : Map[String, String] = Map::new()
+  env.set("STILLFAIL_JOB_MEMORY_LIMIT_BYTES", "262144000")
+  env.set("STILLFAIL_JOBS_MEMORY_LIMIT_BYTES", "314572800")
+  match probe_job_fence(fence_test_io([], env, "", "", "", "")).fence {
+    Some(f) => if f.limits.max != 262144000L || f.total != Some(314572800L) { panic("each its own override") }
+    None => panic("fenced")
+  }
+  // (each way the slice does not hold the jobs: their own scopes, outside it, said why)
+  let off : Map[String, String] = Map::new()
+  off.set("STILLFAIL_JOBS_MEMORY_LIMIT_BYTES", "0")
+  let cases : Array[(Map[String, String], String, String, String, String)] = [
+    (off, "", "", "", "STILLFAIL_JOBS_MEMORY_LIMIT_BYTES=0"),
+    (Map::new(), "", "", "systemctl", "no systemctl"),
+    (Map::new(), "", "systemctl", "", "Failed: systemctl"),
+    (Map::new(), "", "systemd-run", "", "Failed: systemd-run"),
+    (Map::new(), "max", "", "", "the slice's memory.max not as set (12884901888 max)"),
+    (Map::new(), "6442450944", "", "", "the slice's memory.max not as set (12884901888 6442450944)"),
+  ]
+  for c in cases {
+    let (e, slice, fails, without, why) = c
+    let calls : Array[Array[String]] = []
+    let said = probe_job_fence(fence_test_io(calls, e, slice, "", fails, without))
+    match said.fence {
+      Some(f) => {
+        if f.total is Some(_) || f.argv.contains("--slice=stillfail-jobs.slice") || f.limits.max != gib * 12L {
+          panic("alone: " + why)
+        }
+      }
+      None => panic("still fenced: " + why + ": " + said.why)
+    }
+    if said.alone != why || said.why != "" {
+      panic("why alone: " + said.alone)
+    }
+    if why == "STILLFAIL_JOBS_MEMORY_LIMIT_BYTES=0" && (calls.length() != 2 || calls[0][calls[0].length() - 1] != JOB_PROBE_SCRIPT) {
+      panic("the slice never asked for where it is turned off")
+    }
+  }
+}
+
+test "the probe does not fence elsewhere, each said why" {
+  let io = fence_test_io([], Map::new(), "", "", "", "")
+  if probe_job_fence(JobFenceIo::{ ..io, os: "macos" }).why != "not Linux" {
+    panic("not Linux")
+  }
+  let off : Map[String, String] = Map::new()
+  off.set("STILLFAIL_JOB_CGROUP", "0")
+  if probe_job_fence(fence_test_io([], off, "", "", "", "")).why != "STILLFAIL_JOB_CGROUP=0" {
+    panic("turned off")
+  }
+  let none : Map[String, String] = Map::new()
+  none.set("STILLFAIL_JOB_MEMORY_LIMIT_BYTES", "0")
+  if probe_job_fence(fence_test_io([], none, "", "", "", "")).why != "STILLFAIL_JOB_MEMORY_LIMIT_BYTES=0" {
+    panic("no ceiling")
+  }
+  if probe_job_fence(fence_test_io([], Map::new(), "", "", "", "systemd-run")).why != "no systemd-run" {
+    panic("no systemd-run")
+  }
+  let gone = probe_job_fence(fence_test_io([], Map::new(), "", "", "all", ""))
+  if gone.fence is Some(_) || gone.why != "no user scope: Failed to connect to user scope bus via local transport" || gone.alone != "" {
+    panic("no user scope: " + gone.why)
+  }
+  let undelegated = probe_job_fence(fence_test_io([], Map::new(), "", "max", "", ""))
+  if undelegated.fence is Some(_) || undelegated.why != "memory controller not delegated (memory.max max)" {
+    panic("not delegated: " + undelegated.why)
+  }
+  // (as the kernel keeps it: 2000000000 rounded down to its page of 4 KiB)
+  let asked : Map[String, String] = Map::new()
+  asked.set("STILLFAIL_JOB_MEMORY_LIMIT_BYTES", "2000000000")
+  asked.set("STILLFAIL_JOBS_MEMORY_LIMIT_BYTES", "0")
+  if probe_job_fence(fence_test_io([], asked, "", "1999998976", "", "")).fence is None {
+    panic("rounded down to a page")
+  }
+  if probe_job_fence(fence_test_io([], asked, "", "1999934464", "", "")).fence is Some(_) {
+    panic("a page too low")
+  }
+}
+
+test "a lasting job's arguments under a fence, and without one" {
+  let limits = JobMemoryLimits::{ max: 1073741824L, high: None }
+  let fence = JobFence::{ argv: job_scope_argv("/usr/bin/systemd-run", limits, sliced=true), limits: limits, total: Some(3221225472L), cpu_most: 0 }
+  let args = lasting_job_args_under(Some(fence), "make", "/jobs/exit/j1", "/l")
+  let base = lasting_job_args("make", "/jobs/exit/j1", "/l")
+  if args[1] != JOB_FENCE || args[3] != "make" || args[4] != "/jobs/exit/j1" || args[6] != base[1] || args[7] != "/jobs/exit/j1.scope" {
+    panic("fenced words")
+  }
+  if args[8] != job_killed_note(limits, total=Some(3221225472L)) || args[9] != "/usr/bin/systemd-run" || !args.contains("--slice=stillfail-jobs.slice") {
+    panic("fence's words")
+  }
+  let plain = lasting_job_args_under(None, "make", "/jobs/exit/j1", "/l")
+  if plain.length() != base.length() || plain[1] != base[1] {
+    panic("unfenced as before")
+  }
+}
+
+test "the station's own oom_score_adj is lowered as the Node station's" {
+  let wrote : Array[String] = []
+  if lower_oom_score("200\n", fn(v : String) -> Bool { wrote.push(v); true }) != Some(0) || wrote.join(",") != "0" {
+    panic("to 0 where it may")
+  }
+  let user : Array[String] = []
+  if lower_oom_score("200\n", fn(v : String) -> Bool { if v == "100" { user.push(v); true } else { false } }) != Some(100) || user.join(",") != "100" {
+    panic("else to its manager's floor")
+  }
+  if lower_oom_score("200", fn(_ : String) -> Bool { false }) != Some(200) {
+    panic("else left")
+  }
+  if lower_oom_score("50", fn(v : String) -> Bool { v != "0" }) != Some(50) {
+    panic("never raised")
+  }
+  let none : Array[String] = []
+  if lower_oom_score("0", fn(v : String) -> Bool { none.push(v); true }) != Some(0) || lower_oom_score("-500", fn(v : String) -> Bool { none.push(v); true }) != Some(-500) || none.length() != 0 {
+    panic("left at 0 or below")
+  }
+  if lower_oom_score("", fn(_ : String) -> Bool { true }) is Some(_) || lower_oom_score("x", fn(_ : String) -> Bool { true }) is Some(_) {
+    panic("unreadable")
+  }
+}
+
+test "meminfo's totals in bytes" {
+  let info = "MemTotal:       22032632 kB\nMemFree:          265432 kB\nSwapTotal:             0 kB\nHugePages_Total:       0\n"
+  if meminfo_bytes(info, "MemTotal") != 22561415168L || meminfo_bytes(info, "SwapTotal") != 0L || meminfo_bytes(info, "SwapFree") != 0L || meminfo_bytes(info, "HugePages_Total") != 0L {
+    panic("meminfo")
+  }
+}
+
+test "a job's own fence stays within the station's" {
+  let gib : Int64 = 1073741824L
+  let station = JobMemoryLimits::{ max: gib * 12L, high: Some(limit_aligned(gib * 12L * 85L / 100L)) }
+  let fence = JobFence::{ argv: job_scope_argv("/sr", station, sliced=true), limits: station, total: Some(gib * 14L), cpu_most: 800 }
+  let none = JobResourceLimits::{ cpu_quota_percent: None, memory_max_bytes: None }
+  if job_fence_for(fence, none).argv.join(" ") != fence.argv.join(" ") {
+    panic("asking nothing is the station's fence")
+  }
+  // (more than the station's ceiling: the station's; in whole pages; its MemoryHigh 85% of its own)
+  let big = job_fence_for(fence, JobResourceLimits::{ cpu_quota_percent: Some(400), memory_max_bytes: Some(gib * 64L) })
+  if big.limits.max != gib * 12L || big.limits.high != station.high || big.total != Some(gib * 14L) {
+    panic("clamped to the station's ceiling")
+  }
+  if big.argv.join(" ") != "/sr --user --scope --quiet --collect --slice=stillfail-jobs.slice -p MemoryMax=12884901888 -p MemoryHigh=" + station.high.unwrap_or(0L).to_string() + " -p CPUQuota=400% -p OOMPolicy=kill --" {
+    panic("own argv: " + big.argv.join(" "))
+  }
+  let own = job_fence_for(fence, JobResourceLimits::{ cpu_quota_percent: None, memory_max_bytes: Some(4294967296L + 1000L) })
+  if own.limits.max != 4294967296L || own.limits.high != Some(limit_aligned(4294967296L * 85L / 100L)) || own.argv.contains("CPUQuota=100%") {
+    panic("own ceiling in whole pages, MemoryHigh 85% of it: " + own.limits.max.to_string())
+  }
+  if job_killed_note(own.limits, total=own.total) != "[still.fail] killed (SIGKILL), most likely by the kernel at this job's memory ceiling of 4096 MiB or at all jobs' together of 14336 MiB" {
+    panic(job_killed_note(own.limits, total=own.total))
+  }
+  if job_fence_for(fence, JobResourceLimits::{ cpu_quota_percent: None, memory_max_bytes: Some(1000L) }).limits.max != JOB_MEMORY_LEAST {
+    panic("64 MiB at least")
+  }
+  let no_swap = JobFence::{ ..fence, limits: JobMemoryLimits::{ max: gib * 12L, high: None } }
+  if job_fence_for(no_swap, JobResourceLimits::{ cpu_quota_percent: None, memory_max_bytes: Some(gib) }).limits.high is Some(_) {
+    panic("no MemoryHigh where the station's has none")
+  }
+  // (CPUQuota between 10% and all the cores; none where the scope takes none)
+  let cpu_of = fn(f : JobFence, q : Int) -> String {
+    let a = job_fence_for(f, JobResourceLimits::{ cpu_quota_percent: Some(q), memory_max_bytes: None }).argv
+    for w in a {
+      if w.starts_with("CPUQuota=") {
+        return w
+      }
+    }
+    ""
+  }
+  if cpu_of(fence, 100) != "CPUQuota=100%" || cpu_of(fence, 3) != "CPUQuota=10%" || cpu_of(fence, 6400) != "CPUQuota=800%" {
+    panic("CPUQuota clamped")
+  }
+  if cpu_of(JobFence::{ ..fence, cpu_most: 0 }, 100) != "" {
+    panic("no CPUQuota where the scope takes none")
+  }
+  let alone = JobFence::{ ..fence, argv: job_scope_argv("/sr", station), total: None }
+  if job_fence_for(alone, JobResourceLimits::{ cpu_quota_percent: Some(100), memory_max_bytes: None }).argv.contains("--slice=stillfail-jobs.slice") {
+    panic("a scope by itself stays by itself")
+  }
+  let args = lasting_job_args_under(Some(own), "make", "/jobs/exit/j1", "/l")
+  if args[8] != job_killed_note(own.limits, total=Some(gib * 14L)) || !args.contains("MemoryMax=4294967296") {
+    panic("the job's shell under its own fence")
+  }
+}
+
+test "the probe gives CPUQuota only where a scope reads it back" {
+  let asked : Array[Array[String]] = []
+  let p = probe_job_fence(fence_test_io(asked, Map::new(), "", "", "", ""))
+  match p.fence {
+    Some(f) => {
+      if f.cpu_most != 800 || p.cpu_why != "" || f.argv.join(" ").contains("CPUQuota") {
+        panic("CPUQuota up to all 8 cores, the station's own argv without it")
+      }
+      let last = asked[asked.length() - 1]
+      if last[last.length() - 1] != JOB_CPU_PROBE_SCRIPT || !last.contains("CPUQuota=100%") || !last.contains("--slice=stillfail-jobs.slice") {
+        panic("the CPU probe scope in the slice")
+      }
+    }
+    None => panic("fenced: " + p.why)
+  }
+  let cases : Array[(String, String)] = [
+    ("cpu", "cpu controller not delegated (cpu.max max 100000)"),
+    ("cpu run", "no CPUQuota: Unknown assignment: CPUQuota=100%"),
+  ]
+  for c in cases {
+    let said = probe_job_fence(fence_test_io([], Map::new(), "", "", c.0, ""))
+    match said.fence {
+      Some(f) => if f.cpu_most != 0 || said.cpu_why != c.1 || f.limits.max != 12884901888L || f.total is None { panic("memory alone: " + said.cpu_why) }
+      None => panic("still fenced for memory: " + said.why)
+    }
+  }
+  let io = fence_test_io([], Map::new(), "", "", "", "")
+  let unread = probe_job_fence(JobFenceIo::{ ..io, cores: fn() -> Int { 0 } })
+  if unread.cpu_why != "the machine's CPUs not read" || (match unread.fence { Some(f) => f.cpu_most != 0; None => true }) {
+    panic("no cores read: " + unread.cpu_why)
+  }
+  if probe_job_fence(JobFenceIo::{ ..io, os: "macos" }).cpu_why != "" {
+    panic("no fence, no CPU word")
+  }
+  if online_cpus("0-7\n") != 8 || online_cpus("0-3,6") != 5 || online_cpus("0") != 1 || online_cpus("") != 0 || online_cpus("x-2") != 0 {
+    panic("online CPUs")
+  }
+}
+
+test "what a queued task asks of the machine" {
+  let q = fn(small : Bool, cpus : Option[Double], memory : Option[Double]) -> base_codec::Json {
+    let fields = [("screen", base_codec::json_bool(false)), ("small", base_codec::json_bool(small))]
+    match cpus {
+      Some(c) => fields.push(("cpus", base_codec::json_num(c)))
+      None => ()
+    }
+    match memory {
+      Some(m) => fields.push(("memoryMaxBytes", base_codec::json_num(m)))
+      None => ()
+    }
+    base_codec::json_obj(fields)
+  }
+  match job_asks(q(false, Some(4.0), Some(4294967296.0))) {
+    Some(a) => if a.cpu_quota_percent != Some(400) || a.memory_max_bytes != Some(4294967296L) { panic("cpus and memory") }
+    None => panic("asks")
+  }
+  match job_asks(q(true, None, None)) {
+    Some(a) => if a.cpu_quota_percent != Some(100) || a.memory_max_bytes is Some(_) { panic("a small task's one core") }
+    None => panic("small")
+  }
+  if job_asks(q(false, None, None)) is Some(_) || job_asks(base_codec::json_null()) is Some(_) || job_asks(q(false, None, Some(1024.0))) is Some(_) {
+    panic("nothing asked")
+  }
+}

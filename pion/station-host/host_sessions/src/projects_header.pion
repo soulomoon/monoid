@@ -1,0 +1,221 @@
+import "base_codec"
+import "sql_db"
+import "station_drivers"
+import "station_sessions"
+import "station_sys"
+
+// Per-session `<workspace-projects>` delta header (`station/src/sessions/projects.ts` `formatWorkspaceProjectsDelta`)
+// and numbered migration notes + `.stillfail-instructions.md` (`station/src/sessions/actor.ts` `promptFor`), wired
+// directly into `deliver_pending_with` in `pending_turns.pion`.
+
+let WORKSPACE_PROJECTS_MAX_BYTES : Int = 1024
+
+struct ProjectsToldState {
+  names : Array[String]
+  tags : Array[String]
+}
+
+/// Reads home workspace id from `<data>/mesh/cloud.json`, strictly distinguishing `ENOENT` (`Ok(None)`)
+/// from non-`ENOENT` I/O, permission, or JSON parse failures (`Err(...)`) so unreadable `cloud.json` never
+/// falls back to unknown home and leaks home workspace projects into another workspace.
+fn home_workspace_from_disk(data : String) -> Result[Option[String], String] {
+  if data == "" { return Ok(None) }
+  match station_sys::read_file_strict(data + "/mesh/cloud.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(cloud) if matches_null(prop(cloud, "removed_at")) => Ok(optional(field(cloud, "workspace")))
+      Ok(_) => Ok(None)
+      Err(e) => Err("invalid cloud.json: " + e)
+    }
+    Err(station_sys::StrictReadErr::NotFound) => Ok(None)
+    Err(_) => Err("cannot read cloud.json")
+  }
+}
+
+fn render_workspace_projects_header(names : Array[String], tags : Array[String], more : Bool) -> String {
+  let lines : Array[String] = []
+  if names.length() > 0 {
+    let quoted : Array[String] = []
+    for n in names { quoted.push(base_codec::json_stringify(base_codec::json_str(n))) }
+    lines.push("Projects: " + quoted.join(", ") + (if more { ", ..." } else { "" }))
+  }
+  if tags.length() > 0 {
+    let quoted : Array[String] = []
+    for t in tags { quoted.push(base_codec::json_stringify(base_codec::json_str(t))) }
+    lines.push("Tags: " + quoted.join(", "))
+  }
+  "<workspace-projects>\n" + lines.join("\n") + "\n</workspace-projects>"
+}
+
+/// Builds a compact (<= 1 KiB) `<workspace-projects>` delta header for session `key`.
+/// Fails closed (`None`) when `home_ws_res` is `Err` or when no unseen projects/tags remain.
+fn format_workspace_projects_delta(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  row_ws : String,
+  home_ws_res : Result[Option[String], String],
+) -> Option[(String, Array[String], Array[String])] {
+  let home_ws = match home_ws_res {
+    Ok(h) => h
+    Err(_) => return None
+  }
+  let home = home_ws.unwrap_or("")
+  let ws = if row_ws != "" { row_ws } else { home }
+  let sql_args = [base_codec::json_str(home), base_codec::json_str(ws)]
+  let all_names : Array[String] = []
+  let seen_name : Map[String, Bool] = Map::new()
+  match db.all("SELECT t.project AS name FROM threads t WHERE t.project IS NOT NULL AND t.project<>'' AND " + OWNED_PROJECT_THREAD + " GROUP BY t.project ORDER BY t.project LIMIT 200", sql_args) {
+    Ok(rows) => {
+      for r in rows {
+        let name = text_column(r, "name")
+        if name != "" && !seen_name.contains(name) {
+          seen_name.set(name, true)
+          all_names.push(name)
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  if owner.data != "" && (row_ws == "" || home_ws.is_some()) {
+    match agent_root(owner.data) {
+      Ok(root) => match station_sessions::workspace_agent_home_path(root, optional(ws), home_ws) {
+        Ok(agent_home) => {
+          let info = projects_read_best(agent_home)
+          for name in info.names {
+            if name != "" && !seen_name.contains(name) {
+              seen_name.set(name, true)
+              all_names.push(name)
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+  let all_tags : Array[String] = []
+  match db.all("SELECT j.value AS name FROM threads t JOIN json_each(CASE WHEN json_valid(t.tags) THEN t.tags ELSE '[]' END) j WHERE j.type='text' AND " + OWNED_PROJECT_THREAD + " GROUP BY j.value ORDER BY j.value LIMIT 40", sql_args) {
+    Ok(rows) => {
+      for r in rows {
+        let name = text_column(r, "name")
+        if name != "" && !all_tags.contains(name) { all_tags.push(name) }
+      }
+    }
+    Err(_) => ()
+  }
+  if all_names.length() == 0 && all_tags.length() == 0 { return None }
+  all_names.sort()
+  let prev = match owner.projects_told.get(key) {
+    Some(st) => st
+    None => ProjectsToldState::{ names: [], tags: [] }
+  }
+  let unseen : Array[String] = []
+  let seen : Array[String] = []
+  for n in all_names {
+    if prev.names.contains(n) { seen.push(n) } else { unseen.push(n) }
+  }
+  let unseen_tags : Array[String] = []
+  for t in all_tags {
+    if !prev.tags.contains(t) { unseen_tags.push(t) }
+  }
+  let include_tags = unseen_tags.length() > 0
+  if unseen.length() == 0 && !include_tags { return None }
+  let ordered : Array[String] = []
+  for n in unseen { ordered.push(n) }
+  for n in seen { ordered.push(n) }
+  let emitted_names : Array[String] = []
+  let emitted_tags : Array[String] = []
+  let tag_reserve = if include_tags { 200 } else { 0 }
+  let first_pass_limit = WORKSPACE_PROJECTS_MAX_BYTES - tag_reserve
+  let mut next_idx = 0
+  while next_idx < ordered.length() {
+    let name = ordered[next_idx]
+    let trial : Array[String] = []
+    for x in emitted_names { trial.push(x) }
+    trial.push(name)
+    let candidate = render_workspace_projects_header(trial, emitted_tags, next_idx + 1 < ordered.length())
+    if candidate.to_bytes().length() > first_pass_limit { break }
+    emitted_names.push(name)
+    next_idx = next_idx + 1
+  }
+  if include_tags {
+    for tag in unseen_tags {
+      let trial : Array[String] = []
+      for x in emitted_tags { trial.push(x) }
+      trial.push(tag)
+      let candidate = render_workspace_projects_header(emitted_names, trial, next_idx < ordered.length())
+      if candidate.to_bytes().length() > WORKSPACE_PROJECTS_MAX_BYTES { break }
+      emitted_tags.push(tag)
+    }
+    while next_idx < ordered.length() {
+      let name = ordered[next_idx]
+      let trial : Array[String] = []
+      for x in emitted_names { trial.push(x) }
+      trial.push(name)
+      let candidate = render_workspace_projects_header(trial, emitted_tags, next_idx + 1 < ordered.length())
+      if candidate.to_bytes().length() > WORKSPACE_PROJECTS_MAX_BYTES { break }
+      emitted_names.push(name)
+      next_idx = next_idx + 1
+    }
+  }
+  if emitted_names.length() == 0 && emitted_tags.length() == 0 { return None }
+  let text = render_workspace_projects_header(emitted_names, emitted_tags, next_idx < ordered.length())
+  Some((text, emitted_names, emitted_tags))
+}
+
+fn mark_workspace_projects_told(owner : TurnOwner, key : String, names : Array[String], tags : Array[String]) -> Unit {
+  if names.length() == 0 && tags.length() == 0 { return }
+  let st = match owner.projects_told.get(key) {
+    Some(existing) => existing
+    None => {
+      let fresh = ProjectsToldState::{ names: [], tags: [] }
+      owner.projects_told.set(key, fresh)
+      fresh
+    }
+  }
+  for n in names { if !st.names.contains(n) { st.names.push(n) } }
+  for t in tags { if !st.tags.contains(t) { st.tags.push(t) } }
+}
+
+/// Prepares `told_notes` migration notes and writes `.stillfail-instructions.md` for non-isolated sessions
+/// WITHOUT advancing `sessions.told_notes` yet; fails closed on instruction generation or atomic write failure.
+/// Callers must call `commit_turn_notes` ONLY AFTER actual turn/steer delivery succeeds.
+fn prepare_turn_notes_and_instructions(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  row : Map[String, base_codec::Json],
+  isolated : Bool,
+  home_ws_res : Result[Option[String], String],
+) -> Result[(String, Option[Int]), String] {
+  let latest = station_drivers::latest_told(true)
+  let told = match sql_db::row_val(row, "told_notes") {
+    Num(n, _) => n.to_int()
+    _ => latest
+  }
+  if !station_drivers::has_untold(told, true) { return Ok(("", None)) }
+  let next = station_drivers::next_told(told, true)
+  if isolated { return Ok(("", Some(next))) }
+  let ws_dir = text_column(row, "workspace")
+  if ws_dir == "" { return Err("session has no workspace directory for .stillfail-instructions.md") }
+  let home_ws = home_ws_res?
+  let full = ws_dir + "/.stillfail-instructions.md"
+  let text = if owner.data != "" {
+    launch_instructions(db, owner.data, row, ws_dir, home_ws, owner.site_instructions)?
+  } else {
+    station_drivers::session_instructions(ws_dir, optional(text_column(row, "cwd")), "", "", "", owner.site_instructions, station_sys::hostname(), true, true, session_person(db, row))
+  }
+  // A continued terminal session with kept context and no extra instructions legitimately returns `Ok("")`:
+  // leave any pre-existing `.stillfail-instructions.md` untouched on disk and still deliver the turn.
+  if text == "" { return Ok(("", Some(next))) }
+  if !station_sys::write_file_atomic(full, text.to_bytes(), mode=420) {
+    return Err("failed to write " + full)
+  }
+  Ok((station_drivers::untold(told, full, true), Some(next)))
+}
+
+fn commit_turn_notes(db : sql_db::Db, key : String, next_told : Option[Int]) -> Unit {
+  match next_told {
+    Some(n) => { let _ = db.run("UPDATE sessions SET told_notes=?1 WHERE key=?2", [base_codec::json_int(n), base_codec::json_str(key)]) }
+    None => ()
+  }
+}

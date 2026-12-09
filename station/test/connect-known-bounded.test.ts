@@ -90,3 +90,27 @@ test("recent thread ordering seeks each thread's latest message", () => {
     assert.ok(!plan.some((d) => d === "SCAN e"), plan.join("; "));
   } finally { store.close(); }
 });
+
+test("hasConnectThread seeks via threads_at index and enforces workspace isolation", () => {
+  const store = Store.open(":memory:");
+  try {
+    const t = store.openThread("slack:T1", "C1", "10.1", null, null);
+    store.db.prepare(
+      "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,workspace,token,created_at,last_active_at,ws) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    ).run("bot@orig:C1:10.1", "bot@orig", "thread", "C1", "u", "claude", "cc", null, "/tmp/w", "tok", 1, 1, "ws-a");
+    store.joinThread(t.id, "bot@orig:C1:10.1", "bot@orig");
+    assert.equal(store.hasConnectThread("bot@orig", "ws-a", false, "C1", "10.1"), true);
+    assert.equal(store.hasConnectThread("bot@orig", "ws-b", false, "C1", "10.1"), false);
+    assert.equal(store.hasConnectThread("other@orig", "ws-a", false, "C1", "10.1"), false);
+    assert.equal(store.hasConnectThread("bot@orig", "ws-a", false, "C1", "99.9"), false);
+    const plan = store.db.prepare(
+      `EXPLAIN QUERY PLAN SELECT 1 FROM threads t INDEXED BY threads_at
+       JOIN thread_sessions s ON s.thread = t.id
+       JOIN sessions x ON x.key = s.session
+       WHERE t.channel = ?1 AND t.thread_ts = ?2 AND s.connect = ?3 AND (x.ws = ?4 OR (?5 AND x.ws IS NULL))
+       LIMIT 1`,
+    ).all("C1", "10.1", "bot@orig", "ws-a", 0).map((r) => String(r.detail));
+    assert.ok(plan.some((d) => d.includes("SEARCH t USING") && d.includes("threads_at")), plan.join("; "));
+    assert.ok(!plan.some((d) => d.startsWith("SCAN ")), plan.join("; "));
+  } finally { store.close(); }
+});

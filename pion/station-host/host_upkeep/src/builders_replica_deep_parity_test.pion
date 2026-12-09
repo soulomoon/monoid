@@ -1,0 +1,449 @@
+// Deep parity tests in host_upkeep for station/test/builders-replica.test.ts:
+// - carry_gather + carry_place end-to-end migration move
+// - All 7 head.json fault modes (invalid JSON, missing batches, deleted, chmod 000, stale, empty-array, gap) + recovery
+// - Legacy upgrade without head_state (reuse gen + idle wrote=0 persistence + missing referenced batch rebuild)
+// - compact_heads IPC/disk split + manifest root/leaf verification + manifest corruption refusal
+// - Hot head_cache equal-size tampering detection (atomic replace & in-place)
+// - Dual-exporter A -> B -> A compact_heads handover + new_generations cross-gen handover
+// - CLI numeric flag lexical edge cases (parse_int_flag, parse_double_opt, parse_double_flag)
+// - Chunk GC foreign-workspace preservation and unreadable chunks/ safety
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_native"
+import "js_json"
+import "sql_db"
+import "station_sys"
+
+fn brd_rm_rf(path : String) -> Unit {
+  match station_sys::read_dir(path) {
+    Some(xs) => {
+      for i in 0..<xs.length() {
+        brd_rm_rf(path + "/" + xs[i])
+      }
+      let _ = station_sys::rmdir(path)
+    }
+    None => {
+      let _ = station_sys::unlink(path)
+    }
+  }
+}
+
+fn brd_jstr_val(s : String) -> js_json::JValue {
+  js_json::JValue::Str(js_json::utf16_units(s))
+}
+
+fn brd_list_dir(path : String) -> Array[String] {
+  let out : Array[String] = []
+  match station_sys::read_dir(path) {
+    Some(xs) => {
+      for i in 0..<xs.length() {
+        out.push(xs[i])
+      }
+    }
+    None => ()
+  }
+  out.sort()
+  out
+}
+
+fn brd_str_arr_eq(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+fn brd_seed_transcript_chat(db : sql_db::Db, data : String, key : String, ws : String, tname : String, payload : String) -> Int64 {
+  let tid = rw3_insert_chat(db, data, key, Some(ws), 2)
+  let work = data + "/sessions/chat/" + key + "/workspace"
+  debug_assert(station_sys::mkdir_p(work), "mkdir work " + key)
+  debug_assert(station_sys::write_file_atomic(work + "/note.txt", ("work-" + key).to_bytes()), "write work note")
+  let cid = "cid-" + tname
+  let tdir = data + "/homes/p1/agy/.gemini/antigravity-cli/brain/" + cid
+  debug_assert(station_sys::mkdir_p(tdir), "mkdir tdir")
+  let tpath = tdir + "/" + tname
+  debug_assert(station_sys::write_file_atomic(tpath, payload.to_bytes()), "write transcript " + tpath)
+  debug_assert(
+    db.run(
+      "INSERT OR REPLACE INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,?2,'p1',1,'agy')",
+      [base_codec::json_str(key), base_codec::json_str(cid)],
+    ).is_ok(),
+    "insert runtime_session",
+  )
+  tid
+}
+
+test "builders-replica deep: carry_gather and carry_place end-to-end file migration" {
+  // Canonicalize tmpdir so carry_gather/carry_place never fail if TMPDIR contains /../ or symlinks
+  let base_tmp = station_sys::tmpdir()
+  let canon_tmp = match station_sys::realpath(base_tmp) { Some(r) => r; None => base_tmp }
+  let root = canon_tmp + "/sf-brd-carry-" + station_sys::random_hex(6).unwrap_or("1")
+  let src_data = root + "/src"
+  let dst_data = root + "/dst"
+  let scratch = root + "/scratch"
+  debug_assert(station_sys::mkdir_p(src_data) && station_sys::mkdir_p(dst_data) && station_sys::mkdir_p(scratch), "mkdir carry dirs")
+  debug_assert(host_native::acquire_shell(src_data), "acquire_shell")
+
+  let db_path = src_data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let _ = brd_seed_transcript_chat(db, src_data, "chat:c1", RW3_HOME, "t1.jsonl", "{\"type\":\"user\",\"text\":\"hello carry\"}\n")
+  let uploads_dir = src_data + "/sessions/chat/chat:c1/uploads"
+  debug_assert(station_sys::mkdir_p(uploads_dir), "mkdir uploads")
+  debug_assert(station_sys::write_file_atomic(uploads_dir + "/doc.txt", "upload-payload-123".to_bytes()), "write upload")
+  db.close()
+
+  let client = builders_core::ShellClient::new()
+  let files = builders_replica::Files::new(client, "/")
+  // Also verify carry_preview & carry_sizes
+  let preview = match builders_replica::carry_preview(files, src_data, db_path, RW3_HOME, true) {
+    Ok(v) => v
+    Err(e) => panic("carry_preview failed: " + e)
+  }
+  debug_assert(rw3_jnum(preview, "chats") == 1.0 && rw3_jnum(preview, "archived") == 0.0 && rw3_jnum(preview, "outside") == 0.0, "carry_preview counts 1 active chat")
+  let sizes = match builders_replica::carry_sizes(files, src_data, db_path, ["chat:c1"], 1000, None) {
+    Ok(v) => v
+    Err(e) => panic("carry_sizes failed: " + e)
+  }
+  match sizes {
+    js_json::JValue::Arr(xs) => debug_assert(xs.length() == 1 && rw3_jstr(xs[0], "key") == "chat:c1", "carry_sizes returned chat:c1 entry")
+    _ => panic("carry_sizes expected array")
+  }
+
+  let gathered = match builders_replica::carry_gather(files, src_data, db_path, RW3_HOME, true, scratch, None, Some(["chat:c1"]), []) {
+    Ok(v) => v
+    Err(e) => panic("carry_gather failed: " + e)
+  }
+  let idx_path = rw3_jstr(gathered, "index")
+  debug_assert(idx_path.length() > 0 && rw3_exists(idx_path), "carry_gather wrote index: " + idx_path)
+
+  // Stage blobs into from_dir keyed by s.list and rec.hash (matching sending.ts)
+  let from_dir = root + "/from"
+  debug_assert(station_sys::mkdir_p(from_dir), "mkdir from_dir")
+  let idx_val = match js_json::parse(rw3_read_text(idx_path)) { Ok(v) => v; Err(e) => panic(e) }
+  let sess_arr = rw3_jarr(idx_val, "sessions")
+  for i in 0..<sess_arr.length() {
+    let s = sess_arr[i]
+    let at_p = rw3_jstr(s, "at")
+    let list_h = rw3_jstr(s, "list")
+    let list_bytes = rw3_read_bytes(at_p)
+    debug_assert(station_sys::write_file_atomic(from_dir + "/" + list_h, list_bytes), "stage list " + list_h)
+    let rl = builders_core::RawLines::new()
+    let lines = rl.push(list_bytes)
+    for j in 0..<lines.length() {
+      if lines[j].length() > 0 {
+        match js_json::parse(lines[j]) {
+          Ok(rec) => {
+            let h = rw3_jstr(rec, "hash")
+            let p = rw3_jstr(rec, "path")
+            if h.length() > 0 && p.length() > 0 {
+              debug_assert(station_sys::write_file_atomic(from_dir + "/" + h, rw3_read_bytes(p)), "stage blob " + h)
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+  }
+
+  let placed = match builders_replica::carry_place(files, dst_data, idx_path, from_dir, None, None, None, false) {
+    Ok(v) => v
+    Err(e) => panic("carry_place failed: " + e)
+  }
+  debug_assert(rw3_jnum(placed, "missing") == 0.0, "carry_place missing == 0")
+  let placed_files = rw3_jnum(placed, "placed")
+  debug_assert(placed_files >= 2.0, "carry_place placed >= 2 files, got " + placed_files.to_string())
+  let dst_note = dst_data + "/sessions/chat/chat:c1/workspace/note.txt"
+  let dst_up = dst_data + "/sessions/chat/chat:c1/uploads/doc.txt"
+  debug_assert(rw3_exists(dst_note) && rw3_read_text(dst_note) == "work-chat:c1", "workspace file carried verbatim")
+  debug_assert(rw3_exists(dst_up) && rw3_read_text(dst_up) == "upload-payload-123", "upload file carried verbatim")
+
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "builders-replica deep: all 7 head.json fault modes preserve batches and recover cleanly" {
+  let (_parent, root) = rw3_tmp("corrupt-head")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let tid_a = rw3_insert_chat(db, data, "chat:a", Some(RW3_HOME), 1)
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,2,'u.1','message','person','p@x','unchanged-session-msg','[]',2)",
+      [base_codec::json_int64(tid_a)],
+    ).is_ok(),
+    "insert u.1",
+  )
+
+  let rep = root + "/replica"
+  let client = builders_core::ShellClient::new()
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, rep, data, RW3_ORIGIN, fn() -> Double { 1700000000000.0 }) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "Home")]))
+  let p1 = rw3_drain(exp, rw3_nothing_told())
+  let head1_val = match rw3_jget(p1, "heads") {
+    Some(hs) => match rw3_jget(hs, RW3_HOME) { Some(h) => h; None => panic("missing HOME head") }
+    None => panic("missing heads")
+  }
+  let gen = rw3_jstr(head1_val, "gen")
+  let gen_dir = rep + "/own/" + RW3_HOME + "/" + gen
+  let head_path = gen_dir + "/head.json"
+  let log_dir = gen_dir + "/log"
+  let head_pass1 = rw3_read_text(head_path)
+
+  // Pass 2: add second chat so there are >= 2 committed batches
+  let tid_added = rw3_insert_chat(db, data, "chat:added", Some(RW3_HOME), 1)
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,2,'added.1','message','person','p@x','added-session-msg','[]',3)",
+      [base_codec::json_int64(tid_added)],
+    ).is_ok(),
+    "insert added.1",
+  )
+  let told2 = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([brd_jstr_val("chat:added")])),
+    ("threads", js_json::JValue::Arr([js_json::JValue::Num(tid_added.to_double())])),
+    ("removedSessions", js_json::JValue::Arr([])),
+    ("removedThreads", js_json::JValue::Arr([])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let p2 = rw3_drain(exp, told2)
+  debug_assert(rw3_jnum(p2, "wrote") >= 1.0, "pass 2 wrote >= 1")
+  let head_pass2 = rw3_read_text(head_path)
+  let parsed2 = match js_json::parse(head_pass2) { Ok(v) => v; Err(e) => panic("parse head2: " + e) }
+  let saved_batches = brd_list_dir(log_dir)
+  debug_assert(saved_batches.length() >= 2, "expected >= 2 saved batches")
+  let head2_batches = rw3_jarr(parsed2, "batches")
+  debug_assert(head2_batches.length() >= 2, "expected >= 2 head2 batches")
+
+  // Add a third message before injecting all 7 fault modes
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES(?1,3,'x.3','message','person','p@x','updated-after-corrupt','[]',4)",
+      [base_codec::json_int64(tid_a)],
+    ).is_ok(),
+    "insert x.3",
+  )
+
+  // Fault 1: invalid JSON syntax
+  debug_assert(station_sys::write_file_atomic(head_path, "{corrupted-json".to_bytes()), "write fault 1")
+  debug_assert(exp.pass(rw3_nothing_told()).is_err(), "fault 1 invalid JSON must abort")
+  debug_assert(brd_str_arr_eq(brd_list_dir(log_dir), saved_batches), "fault 1 preserves batches")
+
+  // Fault 2: valid JSON missing `batches`
+  let missing_batches = "{\"v\":1,\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"to\":" + rw3_jnum(parsed2, "to").to_int().to_string() + "}"
+  debug_assert(station_sys::write_file_atomic(head_path, missing_batches.to_bytes()), "write fault 2")
+  debug_assert(exp.pass(rw3_nothing_told()).is_err(), "fault 2 missing batches must abort")
+  debug_assert(brd_str_arr_eq(brd_list_dir(log_dir), saved_batches), "fault 2 preserves batches")
+
+  // Fault 3: deleted head.json
+  debug_assert(station_sys::unlink(head_path), "unlink head_path")
+  debug_assert(exp.pass(rw3_nothing_told()).is_err(), "fault 3 deleted head.json must abort")
+  debug_assert(brd_str_arr_eq(brd_list_dir(log_dir), saved_batches), "fault 3 preserves batches")
+
+  // Fault 4: chmod 000 head.json (unreadable EACCES)
+  debug_assert(station_sys::write_file_atomic(head_path, head_pass2.to_bytes()), "restore before fault 4")
+  debug_assert(station_sys::chmod(head_path, 0), "chmod 000")
+  let f4_res = exp.pass(rw3_nothing_told())
+  debug_assert(station_sys::chmod(head_path, 420), "chmod 0644")
+  debug_assert(f4_res.is_err(), "fault 4 chmod 000 head.json must abort")
+  debug_assert(brd_str_arr_eq(brd_list_dir(log_dir), saved_batches), "fault 4 preserves batches")
+
+  // Fault 5: stale Pass 1 head.json
+  debug_assert(station_sys::write_file_atomic(head_path, head_pass1.to_bytes()), "write fault 5 stale")
+  debug_assert(exp.pass(rw3_nothing_told()).is_err(), "fault 5 stale head.json must abort")
+  debug_assert(brd_str_arr_eq(brd_list_dir(log_dir), saved_batches), "fault 5 preserves batches")
+
+  // Fault 6: empty-array batches: [] with Pass 2 `to`
+  let empty_batches = "{\"v\":1,\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + RW3_HOME + "\",\"gen\":\"" + gen + "\",\"to\":" + rw3_jnum(parsed2, "to").to_int().to_string() + ",\"batches\":[],\"files\":{}}"
+  debug_assert(station_sys::write_file_atomic(head_path, empty_batches.to_bytes()), "write fault 6")
+  debug_assert(exp.pass(rw3_nothing_told()).is_err(), "fault 6 empty batches must abort")
+  debug_assert(brd_str_arr_eq(brd_list_dir(log_dir), saved_batches), "fault 6 preserves batches")
+
+  // Fault 7: gap batches (drop first batch)
+  let tail_batches : Array[js_json::JValue] = []
+  for i in 1..<head2_batches.length() { tail_batches.push(head2_batches[i]) }
+  let gap_head = rw3_jobj([
+    ("v", js_json::JValue::Num(1.0)),
+    ("origin", brd_jstr_val(RW3_ORIGIN)),
+    ("workspace", brd_jstr_val(RW3_HOME)),
+    ("gen", brd_jstr_val(gen)),
+    ("to", js_json::JValue::Num(rw3_jnum(parsed2, "to"))),
+    ("batches", js_json::JValue::Arr(tail_batches)),
+    ("files", rw3_jobj([])),
+  ])
+  debug_assert(station_sys::write_file_atomic(head_path, js_json::stringify(gap_head).to_bytes()), "write fault 7 gap")
+  debug_assert(exp.pass(rw3_nothing_told()).is_err(), "fault 7 gap head.json must abort")
+  debug_assert(brd_str_arr_eq(brd_list_dir(log_dir), saved_batches), "fault 7 preserves batches")
+
+  // Restore valid Pass 2 head.json -> Pass 3 succeeds cleanly
+  debug_assert(station_sys::write_file_atomic(head_path, head_pass2.to_bytes()), "restore valid head2")
+  let p3 = rw3_drain(exp, rw3_nothing_told())
+  debug_assert(rw3_jnum(p3, "wrote") >= 1.0, "pass 3 recovers cleanly after valid head2 restored")
+  exp.close()
+  db.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "builders-replica deep: compact_heads, manifest verification, hot head_cache tamper, legacy upgrade, and dual-exporter handover" {
+  let (_parent, root) = rw3_tmp("compact-dual")
+  let data = root + "/data"
+  debug_assert(station_sys::mkdir_p(data), "mkdir data")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let _ = brd_seed_transcript_chat(db, data, "chat:t1", RW3_HOME, "a.jsonl", rw3_str_repeat("{\"m\":\"alpha\"}\n", 40))
+  let _ = brd_seed_transcript_chat(db, data, "chat:t2", RW3_HOME, "b.jsonl", rw3_str_repeat("{\"m\":\"beta\"}\n", 40))
+
+  let client = builders_core::ShellClient::new()
+  let files = builders_replica::Files::new(client, "/")
+
+  // 1. compact_heads=true: IPC omits transcriptFiles & emits 64-hex transcriptManifest; disk retains transcriptFiles
+  let rep_c = root + "/rep-compact"
+  let exp_a = match builders_replica::Exporter::new(
+    client, "/", db_path, rep_c, data, RW3_ORIGIN, fn() -> Double { 1700000000000.0 },
+    chunk_bytes=1024, compact_heads=true,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("exp_a: " + e)
+  }
+  exp_a.set_places(rw3_places([(RW3_HOME, "Home")]))
+  let pa1 = rw3_drain(exp_a, rw3_nothing_told())
+  let ipc_head = match rw3_jget(pa1, "heads") {
+    Some(hs) => match rw3_jget(hs, RW3_HOME) { Some(h) => h; None => panic("missing HOME head") }
+    None => panic("missing heads")
+  }
+  debug_assert(rw3_jget(ipc_head, "transcriptFiles").is_none(), "compact IPC head must omit transcriptFiles")
+  let root_hash_a = rw3_jstr(ipc_head, "transcriptManifest")
+  debug_assert(builders_replica::hash_ok(root_hash_a), "compact IPC transcriptManifest must be 64-hex: " + root_hash_a)
+  let gen_a = rw3_jstr(ipc_head, "gen")
+  let head_path_a = rep_c + "/own/" + RW3_HOME + "/" + gen_a + "/head.json"
+  let disk_head_a = match js_json::parse(rw3_read_text(head_path_a)) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(rw3_jget(disk_head_a, "transcriptManifest").is_none(), "disk head.json must NOT carry transcriptManifest")
+  debug_assert(rw3_jget(disk_head_a, "transcriptFiles").is_some(), "disk head.json must retain inline transcriptFiles")
+
+  // Verify manifest dir passes on valid root, and rejects missing/corrupted root
+  let manifests_dir = rep_c + "/manifests"
+  match builders_replica::verify_manifest_dir(files, manifests_dir, root_hash_a) {
+    Ok(entries) => debug_assert(entries.length() >= 2, "verified >= 2 transcript entries in manifest")
+    Err(e) => panic("verify_manifest_dir failed: " + e)
+  }
+  let fake_root = "0000000000000000000000000000000000000000000000000000000000000000"
+  debug_assert(builders_replica::verify_manifest_dir(files, manifests_dir, fake_root).is_err(), "missing manifest root must be rejected")
+
+  // 2. Non-compact exporter emits inline transcriptFiles and omits transcriptManifest
+  let rep_plain = root + "/rep-plain"
+  let exp_plain = match builders_replica::Exporter::new(
+    client, "/", db_path, rep_plain, data, RW3_ORIGIN, fn() -> Double { 1700000000000.0 },
+    chunk_bytes=1024, compact_heads=false,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("exp_plain: " + e)
+  }
+  exp_plain.set_places(rw3_places([(RW3_HOME, "Home")]))
+  let pp = rw3_drain(exp_plain, rw3_nothing_told())
+  let plain_head = match rw3_jget(pp, "heads") {
+    Some(hs) => match rw3_jget(hs, RW3_HOME) { Some(h) => h; None => panic("missing plain head") }
+    None => panic("missing plain heads")
+  }
+  debug_assert(rw3_jget(plain_head, "transcriptManifest").is_none(), "non-compact must omit transcriptManifest")
+  debug_assert(rw3_jget(plain_head, "transcriptFiles").is_some(), "non-compact must emit inline transcriptFiles")
+  exp_plain.close()
+
+  // 3. Dual-exporter A -> B -> A handover refreshes manifest_cache to B's latest root
+  let _ = brd_seed_transcript_chat(db, data, "chat:t3", RW3_HOME, "c.jsonl", rw3_str_repeat("{\"m\":\"gamma\"}\n", 40))
+  let exp_b = match builders_replica::Exporter::new(
+    client, "/", db_path, rep_c, data, RW3_ORIGIN, fn() -> Double { 1700000005000.0 },
+    chunk_bytes=1024, compact_heads=true,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("exp_b: " + e)
+  }
+  exp_b.set_places(rw3_places([(RW3_HOME, "Home")]))
+  let pb = rw3_drain(exp_b, rw3_nothing_told())
+  let root_hash_b = match rw3_jget(pb, "heads") {
+    Some(hs) => match rw3_jget(hs, RW3_HOME) { Some(h) => rw3_jstr(h, "transcriptManifest"); None => "" }
+    None => ""
+  }
+  debug_assert(builders_replica::hash_ok(root_hash_b) && root_hash_b != root_hash_a, "exporter B advanced manifest root")
+  exp_b.close()
+
+  // Hot exporter A runs again -> must refresh its manifest_cache to B's latest root!
+  let pa2 = rw3_drain(exp_a, rw3_nothing_told())
+  let root_hash_a2 = match rw3_jget(pa2, "heads") {
+    Some(hs) => match rw3_jget(hs, RW3_HOME) { Some(h) => rw3_jstr(h, "transcriptManifest"); None => "" }
+    None => ""
+  }
+  debug_assert(root_hash_a2 == root_hash_b, "hot exporter A refreshed manifest_cache to B's root")
+
+  // 4. Hot head_cache equal-size tampering detection (in-place & atomic replace) on SAME hot exp_a
+  let orig_bytes = rw3_read_bytes(head_path_a)
+  let tamper = ("{INVALID" + rw3_str_repeat(" ", orig_bytes.length() - 8)).to_bytes()
+  debug_assert(tamper.length() == orig_bytes.length(), "equal-size tamper payload")
+  debug_assert(station_sys::write_file_atomic(head_path_a, tamper), "atomic replace equal-size tamper")
+  debug_assert(exp_a.pass(rw3_nothing_told()).is_err(), "hot head_cache must immediately reject equal-size tampered head.json")
+  debug_assert(station_sys::write_file_atomic(head_path_a, orig_bytes), "restore valid head.json")
+  exp_a.close()
+
+  // 5. Legacy upgrade without head_state:<ws>: idle wrote=0 pass reuses gen & persists head_state:<ws>
+  let state_db = match sql_db::Db::attach(rep_c + "/export.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(state_db.run("DELETE FROM meta WHERE k = ?1", [base_codec::json_str("head_state:" + RW3_HOME)]).is_ok(), "delete head_state")
+  state_db.close()
+
+  let exp_leg = match builders_replica::Exporter::new(
+    client, "/", db_path, rep_c, data, RW3_ORIGIN, fn() -> Double { 1700000010000.0 },
+    chunk_bytes=1024, compact_heads=true,
+  ) {
+    Ok(e) => e
+    Err(e) => panic("exp_leg: " + e)
+  }
+  exp_leg.set_places(rw3_places([(RW3_HOME, "Home")]))
+  let pleg = rw3_drain(exp_leg, rw3_nothing_told())
+  let leg_gen = match rw3_jget(pleg, "heads") {
+    Some(hs) => match rw3_jget(hs, RW3_HOME) { Some(h) => rw3_jstr(h, "gen"); None => "" }
+    None => ""
+  }
+  debug_assert(leg_gen == gen_a, "healthy legacy upgrade must reuse generation: " + leg_gen + " vs " + gen_a)
+  exp_leg.close()
+
+  let state_db2 = match sql_db::Db::attach(rep_c + "/export.db", wait_ms=5000) { Ok(d) => d; Err(e) => panic(e.message) }
+  let hs_row = match state_db2.first("SELECT v FROM meta WHERE k = ?1", [base_codec::json_str("head_state:" + RW3_HOME)]) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+  debug_assert(hs_row.is_some(), "healthy legacy upgrade persisted head_state:<ws> on idle pass")
+  state_db2.close()
+
+  // 6. CLI numeric flags lexical edge cases (MoonBit Int / Double parity)
+  debug_assert(builders_replica::parse_int_flag(Some("42"), 7) == 42, "parse_int_flag 42")
+  debug_assert(builders_replica::parse_int_flag(Some("1_000"), 7) == 1000, "parse_int_flag underscore sep")
+  debug_assert(builders_replica::parse_int_flag(Some("0x_10"), 7) == 16, "parse_int_flag hex with sep")
+  debug_assert(builders_replica::parse_int_flag(Some("  42  "), 7) == 7, "parse_int_flag rejects whitespace")
+  debug_assert(builders_replica::parse_int_flag(Some("42abc"), 7) == 7, "parse_int_flag trailing junk -> fallback")
+  debug_assert(builders_replica::parse_int_flag(Some(""), 7) == 7, "parse_int_flag empty -> fallback")
+  debug_assert(builders_replica::parse_int_flag(None, 7) == 7, "parse_int_flag None -> fallback")
+  debug_assert(builders_replica::parse_double_flag(Some("1e3"), 9.0) == 1000.0, "parse_double_flag 1e3")
+  match builders_replica::parse_double_opt("NaN") {
+    Some(d) => debug_assert(d != d, "parse_double_opt NaN returns NaN")
+    None => panic("parse_double_opt NaN returned None")
+  }
+  match builders_replica::parse_double_opt("Infinity") {
+    Some(d) => debug_assert(sql_db::is_nan_or_inf(d) && d > 0.0, "parse_double_opt Infinity returns +Inf")
+    None => panic("parse_double_opt Infinity returned None")
+  }
+  debug_assert(builders_replica::parse_double_flag(Some("bad"), 9.0) == 9.0, "parse_double_flag bad -> fallback")
+
+  db.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}

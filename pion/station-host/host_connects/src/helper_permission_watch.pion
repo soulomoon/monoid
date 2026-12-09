@@ -1,0 +1,246 @@
+import "base_codec"
+import "host_runtime"
+import "net"
+import "nodepath"
+import "station_common"
+
+struct PermissionSnapshot {
+  checked : Int64
+  json : String
+}
+
+struct PermissionWatch {
+  helper : DesktopHelper
+  helper_files : Option[HelperFiles]
+  /// Told the curtain went by itself (`{event: "curtain", on: false, reason}`).
+  views : ScreenViews
+  wake : host_runtime::Mailbox[Unit]
+  snapshot : Mutex[PermissionSnapshot]
+}
+
+pub fn ConnectsHandle::follow_permissions(
+  self : ConnectsHandle, w : World, s : Scope, helper : Option[DesktopHelper],
+  stop : host_runtime::CancelToken, dirty : Channel[Bool],
+) -> Unit {
+  // Always attach overview dirty channel to Drive so off-actor root refreshes notify even without a macOS Helper.
+  self.drive.attach_dirty(dirty)
+  let helper = match helper { Some(helper) => helper; None => return }
+  let opened : Result[host_runtime::Mailbox[Unit], String] = host_runtime::Mailbox::new(1)
+  let wake = match opened { Ok(wake) => wake; Err(_) => return }
+  let hf = self.drive.attach_helper(w, helper, dirty)
+  let watch = PermissionWatch::{ helper, helper_files: Some(hf), views: self.screen_views, wake, snapshot: Mutex::new(PermissionSnapshot::{ checked: -30000000L, json: "" }) }
+  let _ = self.permission_watch.lock()
+  self.permission_watch.set(Some(watch))
+  self.permission_watch.unlock()
+  // (a desktop view opening wakes it too: the curtain's going by itself comes on it)
+  self.screen_views.wake_watch_with(wake)
+  spawn(s, fn() -> Unit { watch.run(w, stop, dirty); wake.release(w) })
+}
+
+fn PermissionWatch::overview_with(self : PermissionWatch, now_us : Int64, can_request : Bool) -> Option[base_codec::Json] {
+  let snapshot = self.snapshot.lock()
+  self.snapshot.unlock()
+  if now_us - snapshot.checked >= 30000000L { let _ = self.wake.try_send(()) }
+  match base_codec::json_parse(snapshot.json) {
+    Ok(Obj(fields)) => {
+      base_codec::json_obj_set(fields, "request", base_codec::json_bool(can_request))
+      Some(base_codec::json_obj(fields))
+    }
+    _ => None
+  }
+}
+
+pub fn ConnectsHandle::permission_overview(self : ConnectsHandle, can_request : Bool) -> Option[base_codec::Json] {
+  let watch = self.permission_watch.lock()
+  self.permission_watch.unlock()
+  let watch = match watch { Some(watch) => watch; None => return None }
+  watch.overview_with(clock_monotonic_us(), can_request)
+}
+
+pub fn ConnectsHandle::shared_helper(self : ConnectsHandle) -> Option[DesktopHelper] {
+  let watch = self.permission_watch.lock()
+  self.permission_watch.unlock()
+  match watch { Some(w) => Some(w.helper); None => None }
+}
+
+fn helper_permission_json(status : base_codec::Json, lan : String, app : String, folders_enabled : Bool = true) -> base_codec::Json {
+  let grants : Array[base_codec::Json] = []
+  let asking : Array[base_codec::Json] = []
+  for grant in DESKTOP_GRANTS {
+    if !folders_enabled && grant != "capture" && grant != "control" && grant != "localNetwork" { continue }
+    let state = if grant == "localNetwork" { lan } else { desktop_grant_state(status, grant) }
+    let name = base_codec::json_str(grant)
+    if grant != "localNetwork" || lan != "unknown" {
+      grants.push(base_codec::json_obj([("grant", name), ("state", base_codec::json_str(state))]))
+    }
+  }
+  if base_codec::json_get(status, "asking") is Some(Bool(true)) {
+    if let Some(Arr(asked)) = base_codec::json_get(status, "asked") {
+      for name in asked {
+        if (name is Str(grant)) && DESKTOP_GRANTS.contains(grant) { asking.push(name) }
+      }
+    }
+  }
+  let fields = [
+    ("grants", base_codec::json_arr(grants)),
+    ("asking", base_codec::json_arr(asking)),
+    ("screen", base_codec::json_bool(desktop_screen_granted(status))),
+  ]
+  if lan != "unknown" { fields.push(("localNetworkName", base_codec::json_str(app))) }
+  base_codec::json_obj(fields)
+}
+
+fn PermissionWatch::refresh_with(
+  self : PermissionWatch,
+  dirty : Channel[Bool],
+  now_us : Int64,
+  app_name : String,
+  force : Bool,
+  fetch_status : (Bool) -> Result[base_codec::Json, String],
+  lan_of : (base_codec::Json) -> String,
+) -> Bool {
+  let (status_opt, _) = self.helper.refresh_grants_with(force, fetch_status)
+  let updated = match status_opt {
+    Some(status) => {
+      if let Some(hf) = self.helper_files { hf.sync_from_status(status, false) }
+      let folders_enabled = self.helper.grants_folders_enabled()
+      base_codec::json_stringify(helper_permission_json(status, lan_of(status), app_name, folders_enabled=folders_enabled))
+    }
+    None => ""
+  }
+  let before = self.snapshot.lock()
+  let changed = updated != "" && updated != before.json
+  self.snapshot.set(PermissionSnapshot::{ checked: now_us, json: if updated == "" { before.json } else { updated } })
+  self.snapshot.unlock()
+  if changed {
+    let _ = dirty.send(true)
+    self.views.changed()
+  }
+  changed
+}
+
+fn PermissionWatch::refresh(self : PermissionWatch, w : World, stop : host_runtime::CancelToken, dirty : Channel[Bool], force : Bool = true) -> Unit {
+  let exe = world_args(w)[0]
+  let app = exe.index_of(".app/Contents/")
+  let name = if app < 0 { "stillfail-station" } else { nodepath::basename("/", exe.slice(0, app)) }
+  let _ = self.refresh_with(
+    dirty,
+    clock_monotonic_us(),
+    name,
+    force,
+    fn(f : Bool) -> Result[base_codec::Json, String] { self.helper.status(w, stop, force=f) },
+    fn(st : base_codec::Json) -> String { desktop_grant_state(st, "localNetwork") },
+  )
+}
+
+/// Handles one parsed watch JSON line; returns `(next_watching, refresh, recheck_files)`.
+fn PermissionWatch::handle_watch_note(
+  self : PermissionWatch,
+  note : base_codec::Json,
+  watching : Bool,
+  fetch_curtain : () -> Option[Bool],
+) -> Result[(Bool, Bool, Bool), String] {
+  if !watching {
+    if !(base_codec::json_get(note, "ok") is Some(Bool(true))) { return Err("still.fail Helper rejected its watch") }
+    let _ = self.views.curtain_reconciled(fetch_curtain())
+    return Ok((true, true, true))
+  }
+  if station_common::json_str_field(note, "event") == Some("grants") {
+    self.helper.invalidate_grants()
+    return Ok((true, true, true))
+  }
+  if station_common::json_str_field(note, "event") == Some("curtain") && base_codec::json_get(note, "on") is Some(Bool(false)) {
+    self.views.curtain_ended(station_common::json_str_field(note, "reason").unwrap_or(""))
+  }
+  Ok((true, false, false))
+}
+
+fn PermissionWatch::run(self : PermissionWatch, w : World, stop : host_runtime::CancelToken, dirty : Channel[Bool]) -> Unit {
+  if let Some(hf) = self.helper_files { hf.refresh_mounts(w, stop) }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let reactor = match opened { Ok(r) => r; Err(_) => return }
+  if reactor.add(w, self.wake.fd, 0, net::EV_READ) && reactor.wait(w, -1).is_ok() {
+    while !host_runtime::cancelled(stop) {
+      let _ = self.wake.receive()
+      let _ = self.follow(w, stop, dirty, reactor)
+      let before = self.snapshot.lock()
+      self.snapshot.set(PermissionSnapshot::{ ..before, checked: clock_monotonic_us() })
+      self.snapshot.unlock()
+      if host_runtime::cancelled(stop) { break }
+      // timer: retry the local Helper after a failed connection or a process restart.
+      let _ = reactor.wait(w, 30000)
+    }
+  }
+  reactor.close(w)
+}
+
+fn PermissionWatch::follow(self : PermissionWatch, w : World, stop : host_runtime::CancelToken, dirty : Channel[Bool], reactor : host_runtime::Reactor[Int]) -> Result[Unit, String] {
+  self.helper.ensure(w, stop)?
+  let token = helper_token(self.helper.data)?
+  let fd = self.helper.dial(w)
+  if fd < 0 { return Err("still.fail Helper did not answer") }
+  let result = if reactor.add(w, fd, 1, net::EV_READ | net::EV_WRITE) {
+    let wire = base_codec::json_stringify(base_codec::json_obj([input_word("op", "watch"), input_word("token", token)]))
+    self.follow_grants(w, stop, dirty, reactor, fd, wire + "\n")
+  } else { Err("cannot watch still.fail Helper") }
+  let _ = reactor.remove(w, fd)
+  tcp_close(w, fd)
+  result
+}
+
+fn PermissionWatch::follow_grants(self : PermissionWatch, w : World, stop : host_runtime::CancelToken, dirty : Channel[Bool], reactor : host_runtime::Reactor[Int], fd : Int, wire : String) -> Result[Unit, String] {
+  let output = host_runtime::Stream::new(fd)
+  if !output.enqueue(wire) { return Err("invalid Helper watch request") }
+  let mut input = ""
+  let mut watching = false
+  while !host_runtime::cancelled(stop) {
+    let mut refresh = false
+    let mut recheck_files = false
+    for event in reactor.wait(w, if watching { -1 } else { 3000 })? {
+      match event {
+        Source(0, _) => {
+          let _ = self.wake.receive()
+          let before = self.snapshot.lock()
+          self.snapshot.unlock()
+          refresh = refresh || clock_monotonic_us() - before.checked >= 30000000L
+        }
+        Source(_, mask) => {
+          if (mask & net::EV_WRITE) != 0 && !output.drain(w) { return Err("still.fail Helper closed its watch") }
+          if (mask & (net::EV_READ | net::EV_ERR)) != 0 {
+            let chunk = StringBuilder()
+            let n = tcp_read_nb(w, fd, chunk, 4096)
+            if n == net::IO_AGAIN { continue }
+            if n <= 0 { return Err("still.fail Helper ended its watch") }
+            input = input + chunk.to_string()
+            while input.index_of("\n") >= 0 {
+              let end = input.index_of("\n")
+              let note = helper_parse_response(input.slice(0, end))?
+              input = input.slice(end + 1, input.length())
+              let (next_w, do_ref, do_files) = self.handle_watch_note(note, watching, fn() -> Option[Bool] {
+                match self.helper.request(w, stop, [("op", base_codec::json_str("curtain"))]) {
+                  Ok(told) => station_common::json_bool_field(told, "on")
+                  Err(_) => None
+                }
+              })?
+              watching = next_w
+              refresh = refresh || do_ref
+              recheck_files = recheck_files || do_files
+            }
+            if input.length() > 16384 { return Err("still.fail Helper watch event is too large") }
+          }
+        }
+        _ => return Ok(())
+      }
+    }
+    if !reactor.interest(w, fd, true, output.pending() > 0) { return Err("still.fail Helper watch lost its socket") }
+    if refresh { self.refresh(w, stop, dirty, force=recheck_files) }
+    if recheck_files {
+      if let Some(hf) = self.helper_files {
+        hf.refresh_mounts(w, stop)
+        let tops = hf.on_grants_changed()
+        if tops.length() > 0 { hf.refresh(w, stop, tops) }
+      }
+    }
+  }
+  Ok(())
+}

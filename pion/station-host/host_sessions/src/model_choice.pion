@@ -1,0 +1,423 @@
+import "base_codec"
+import "sql_db"
+import "station_common"
+import "station_sessions"
+
+// Model selection when an agent opens a chat without naming a model (station/src/sessions/model-choice.ts),
+// and the shortlist of models offered before typing on a connect (hub.ts `modelsFor` / `modelsFirst`).
+
+let MODEL_CHOICE_USED_WITHIN_MS : Int64 = 2592000000L
+let MODEL_CHOICE_FEW_MOST : Int = 12
+
+struct ModelCandidate {
+  runtime : String
+  model : Option[String]
+}
+
+struct ModelUsed {
+  runtime : String
+  model : Option[String]
+  n : Int64
+}
+
+enum ModelChoiceResult {
+  Pick(ModelCandidate)
+  Ask(Array[(ModelCandidate, Int64)])
+}
+
+fn candidate_key(runtime : String, model : Option[String]) -> String {
+  match model {
+    None => runtime + "\0"
+    Some(m) => runtime + "\0\x01" + station_sessions::model_key(m)
+  }
+}
+
+fn candidate_eq(a : ModelCandidate, b : ModelCandidate) -> Bool {
+  a.runtime == b.runtime && match (a.model, b.model) {
+    (None, None) => true
+    (Some(ma), Some(mb)) => station_sessions::model_key(ma) == station_sessions::model_key(mb)
+    _ => false
+  }
+}
+
+/// The models the workspace's enabled profiles run, each once (in their order), optionally
+/// filtered to `runtime`. When `leads` is true, only each profile's first model (`p.model`, else
+/// the first resolved model) is included.
+fn model_candidates(
+  cfg : base_codec::Json,
+  ws : Option[String],
+  home : Option[String],
+  statuses : Map[String, (base_codec::Json, base_codec::Json)],
+  runtime : Option[String],
+  leads : Bool = false,
+) -> Array[ModelCandidate] {
+  let out : Array[ModelCandidate] = []
+  let seen : Map[String, Bool] = Map::new()
+  let disabled = string_items(prop(cfg, "disabledRuntimes"))
+  let profiles = match prop(cfg, "profiles") { Arr(rows) => rows; _ => [] }
+  for p in profiles {
+    let id = field(p, "id")
+    if id == "" || prop(p, "enabled") is Bool(false) || !profile_serves_ws(p, ws, home) { continue }
+    let check = match statuses.get(id) { Some((chk, _)) => chk; None => base_codec::json_null() }
+    let subscription = field(prop(p, "access"), "kind") == "subscription"
+    let explicit_model = optional(field(p, "model"))
+    let resolved = station_sessions::resolve_profile_models(
+      subscription,
+      p,
+      explicit_model,
+      string_items(prop(check, "models")),
+      string_items(prop(check, "allowedModels")),
+    )
+    let runs : Array[String] = if leads {
+      match explicit_model {
+        Some(m) => [m]
+        None => if resolved.models.length() > 0 { [resolved.models[0]] } else { [] }
+      }
+    } else {
+      resolved.models
+    }
+    for r in resolved_profile_runtimes(p) {
+      if disabled.contains(r) { continue }
+      match runtime {
+        Some(want) if want != "" && r != want => continue
+        _ => ()
+      }
+      if runs.length() > 0 {
+        for m in runs {
+          let key = candidate_key(r, Some(m))
+          if seen.contains(key) { continue }
+          seen.set(key, true)
+          out.push(ModelCandidate::{ runtime: r, model: Some(m) })
+        }
+      } else {
+        let key = candidate_key(r, None)
+        if seen.contains(key) { continue }
+        seen.set(key, true)
+        out.push(ModelCandidate::{ runtime: r, model: None })
+      }
+    }
+  }
+  out
+}
+
+/// The models explicitly named in config.json for the workspace's enabled profiles (`p.named`).
+fn model_named_candidates(
+  cfg : base_codec::Json,
+  ws : Option[String],
+  home : Option[String],
+  statuses : Map[String, (base_codec::Json, base_codec::Json)],
+) -> Array[ModelCandidate] {
+  let out : Array[ModelCandidate] = []
+  let seen : Map[String, Bool] = Map::new()
+  let disabled = string_items(prop(cfg, "disabledRuntimes"))
+  let profiles = match prop(cfg, "profiles") { Arr(rows) => rows; _ => [] }
+  for p in profiles {
+    let id = field(p, "id")
+    if id == "" || prop(p, "enabled") is Bool(false) || !profile_serves_ws(p, ws, home) { continue }
+    let check = match statuses.get(id) { Some((chk, _)) => chk; None => base_codec::json_null() }
+    let subscription = field(prop(p, "access"), "kind") == "subscription"
+    let resolved = station_sessions::resolve_profile_models(
+      subscription,
+      p,
+      optional(field(p, "model")),
+      string_items(prop(check, "models")),
+      string_items(prop(check, "allowedModels")),
+    )
+    for r in resolved_profile_runtimes(p) {
+      if disabled.contains(r) { continue }
+      for m in resolved.named {
+        let key = candidate_key(r, Some(m))
+        if seen.contains(key) { continue }
+        seen.set(key, true)
+        out.push(ModelCandidate::{ runtime: r, model: Some(m) })
+      }
+    }
+  }
+  out
+}
+
+/// Picks the starter's clearly most used model (at least twice as often as any other),
+/// or returns the close contenders (used more than half as often as the leader, most used first)
+/// to ask the person about. When none was used, falls back to `leads`.
+fn choose_model(
+  cands : Array[ModelCandidate],
+  used : Array[ModelUsed],
+  leads : Array[ModelCandidate],
+) -> ModelChoiceResult {
+  if cands.length() == 1 {
+    return ModelChoiceResult::Pick(cands[0])
+  }
+  let named_index : Map[String, Int] = Map::new()
+  let default_index : Map[String, Int] = Map::new()
+  for i in 0..<cands.length() {
+    let c = cands[i]
+    match c.model {
+      None => if !default_index.contains(c.runtime) { default_index.set(c.runtime, i) }
+      Some(_) => {
+        let k = candidate_key(c.runtime, c.model)
+        if !named_index.contains(k) { named_index.set(k, i) }
+      }
+    }
+  }
+  let counts : Array[Int64] = []
+  for _ in 0..<cands.length() { counts.push(0L) }
+  for u in used {
+    let idx = match u.model {
+      Some(_) => match named_index.get(candidate_key(u.runtime, u.model)) {
+        Some(i) => i
+        None => default_index.get(u.runtime).unwrap_or(-1)
+      }
+      None => default_index.get(u.runtime).unwrap_or(-1)
+    }
+    if idx >= 0 {
+      counts[idx] = counts[idx] + u.n
+    }
+  }
+  let mut most = 0L
+  for c in counts {
+    if c > most { most = c }
+  }
+  if most == 0L {
+    if leads.length() == 1 {
+      return ModelChoiceResult::Pick(leads[0])
+    }
+    let ask_leads : Array[(ModelCandidate, Int64)] = []
+    for c in leads { ask_leads.push((c, 0L)) }
+    return ModelChoiceResult::Ask(ask_leads)
+  }
+  let close : Array[(ModelCandidate, Int64)] = []
+  for i in 0..<cands.length() {
+    if counts[i] * 2L > most {
+      close.push((cands[i], counts[i]))
+    }
+  }
+  if close.length() == 1 {
+    return ModelChoiceResult::Pick(close[0].0)
+  }
+  // Stable insertion sort descending by n (preserving candidate order on ties).
+  for i in 1..<close.length() {
+    let cur = close[i]
+    let mut j = i
+    while j > 0 && close[j - 1].1 < cur.1 {
+      close[j] = close[j - 1]
+      j = j - 1
+    }
+    close[j] = cur
+  }
+  ModelChoiceResult::Ask(close)
+}
+
+/// Formats the refusal message explaining which candidate models to ask the person about.
+fn ask_which_model(ask : Array[(ModelCandidate, Int64)], where_label : String) -> String {
+  let parts : Array[String] = []
+  for item in ask {
+    let (c, n) = item
+    let mname = match c.model { Some(m) => m; None => c.runtime + "'s default" }
+    let used_text = if n == 0L {
+      "not used"
+    } else if n == 1L {
+      "1 chat"
+    } else {
+      n.to_string() + " chats"
+    }
+    parts.push(mname + " (runtime " + c.runtime + ", " + used_text + " in 30 days)")
+  }
+  let sb = StringBuilder()
+  sb.write_string("no model given, and no one model is clearly the most used by the person this chat goes to on ")
+  sb.write_string(where_label)
+  sb.write_string(" (the most used must be used at least twice as often as any other): ")
+  for i in 0..<parts.length() {
+    if i > 0 { sb.write_string("; ") }
+    sb.write_string(parts[i])
+  }
+  sb.write_string(". Ask them which (in your chat, an options card fits), then call chat_create again with that model and its runtime, and the same key")
+  sb.to_string()
+}
+
+/// Shortlists at most `MODEL_CHOICE_FEW_MOST` (12) models to offer before the person types anything:
+/// all if <= 12; otherwise `all[0]`, the person's most used models, then `named`, deduplicated.
+fn few_models(
+  all : Array[ModelCandidate],
+  used : Array[ModelUsed],
+  named : Array[ModelCandidate],
+) -> Array[ModelCandidate] {
+  if all.length() <= MODEL_CHOICE_FEW_MOST {
+    return all
+  }
+  let index : Map[String, Int] = Map::new()
+  for i in 0..<all.length() {
+    let k = candidate_key(all[i].runtime, all[i].model)
+    if !index.contains(k) { index.set(k, i) }
+  }
+  let counts : Array[Int64] = []
+  for _ in 0..<all.length() { counts.push(0L) }
+  for u in used {
+    match index.get(candidate_key(u.runtime, u.model)) {
+      Some(i) => counts[i] = counts[i] + u.n
+      None => ()
+    }
+  }
+  let most : Array[Int] = []
+  for i in 0..<all.length() {
+    if counts[i] > 0L { most.push(i) }
+  }
+  // Sort by count descending, tie-breaking by original index ascending.
+  for i in 1..<most.length() {
+    let cur = most[i]
+    let mut j = i
+    while j > 0 && (counts[most[j - 1]] < counts[cur] || (counts[most[j - 1]] == counts[cur] && most[j - 1] > cur)) {
+      most[j] = most[j - 1]
+      j = j - 1
+    }
+    most[j] = cur
+  }
+  let order : Array[Int] = [0]
+  for idx in most { order.push(idx) }
+  for nc in named {
+    match index.get(candidate_key(nc.runtime, nc.model)) {
+      Some(i) => order.push(i)
+      None => ()
+    }
+  }
+  let seen_idx : Map[Int, Bool] = Map::new()
+  let out : Array[ModelCandidate] = []
+  for idx in order {
+    if seen_idx.contains(idx) { continue }
+    seen_idx.set(idx, true)
+    out.push(all[idx])
+    if out.length() >= MODEL_CHOICE_FEW_MOST { break }
+  }
+  out
+}
+
+/// Counts chats `created_by` started since `since`, grouped by `(runtime, model)` using `sessions_models`.
+fn models_used_by(db : sql_db::Db, created_by : String, since : Int64) -> Result[Array[ModelUsed], sql_db::SqlError] {
+  let rows = db.all(
+    "SELECT runtime, model, COUNT(*) AS n FROM sessions INDEXED BY sessions_models WHERE created_by = ?1 AND created_at >= ?2 GROUP BY runtime, model",
+    [base_codec::json_str(created_by), sql_db::int64_to_json(since)],
+  )?
+  let out : Array[ModelUsed] = []
+  for r in rows {
+    let rt = text_column(r, "runtime")
+    let model = match sql_db::row_val(r, "model") {
+      Str(s) => Some(s)
+      _ => None
+    }
+    let n = station_store::json_i64(sql_db::row_val(r, "n")).unwrap_or(0L)
+    if rt != "" && n > 0L {
+      out.push(ModelUsed::{ runtime: rt, model, n })
+    }
+  }
+  Ok(out)
+}
+
+/// The effort `created_by` started most of their chats here on `(runtime, model)` with lately
+/// (`station/src/sessions/opened.ts` `usualEffort`), or None when they named none.
+fn usual_effort(
+  db : sql_db::Db,
+  created_by : String,
+  runtime : String,
+  model : Option[String],
+  now : Int64,
+) -> Result[Option[String], sql_db::SqlError] {
+  if created_by == "" || runtime == "" { return Ok(None) }
+  let has_idx = db.has_schema("index", "sessions_efforts").unwrap_or(false)
+  let rows = station_store::efforts_used_by_db(db, has_idx, created_by, runtime, model, now - MODEL_CHOICE_USED_WITHIN_MS)?
+  if rows.length() > 0 { Ok(Some(rows[0].effort)) } else { Ok(None) }
+}
+
+/// Chooses the runtime and model for a chat opened here when the caller named no model (`opened.ts` `chosenHere`).
+fn chosen_here(
+  db : sql_db::Db,
+  cfg : base_codec::Json,
+  statuses : Map[String, (base_codec::Json, base_codec::Json)],
+  created_by : String,
+  ws : Option[String],
+  home : Option[String],
+  runtime : Option[String],
+  now : Int64,
+) -> Result[ModelCandidate, sql_db::SqlError] {
+  let cands = model_candidates(cfg, ws, home, statuses, runtime, leads=false)
+  if cands.length() == 0 {
+    let msg = match runtime {
+      Some(r) if r != "" => "no " + r + " profile on the station it is opened on"
+      _ => "no profile on the station it is opened on"
+    }
+    return Err(reject(msg))
+  }
+  let used = models_used_by(db, created_by, now - MODEL_CHOICE_USED_WITHIN_MS)?
+  let leads = model_candidates(cfg, ws, home, statuses, runtime, leads=true)
+  match choose_model(cands, used, leads) {
+    Pick(c) => Ok(c)
+    Ask(ask) => Err(reject(ask_which_model(ask, "the station it is opened on")))
+  }
+}
+
+/// All model choices available for a connect (`hub.ts` `modelsFor`), with the connect's own bind first.
+fn connect_models_for(
+  cfg : base_codec::Json,
+  cloud : base_codec::Json,
+  statuses : Map[String, (base_codec::Json, base_codec::Json)],
+  connect_id : String,
+) -> Array[ModelCandidate] {
+  let home = optional(field(cloud, "workspace"))
+  let mut found_connect : Option[base_codec::Json] = None
+  for c in values(prop(cfg, "connects")) {
+    if field(c, "id") == connect_id {
+      found_connect = Some(c)
+      break
+    }
+  }
+  let connect = match found_connect { Some(c) => c; None => return [] }
+  let bind = prop(connect, "bind")
+  let own_rt = field(bind, "runtime")
+  let own = ModelCandidate::{ runtime: own_rt, model: optional(field(bind, "model")) }
+  let ws = optional(field(connect, "workspace"))
+  let all = model_candidates(cfg, ws, home, statuses, None, leads=false)
+  let out : Array[ModelCandidate] = []
+  if own_rt != "" { out.push(own) }
+  for c in all {
+    if own_rt != "" && candidate_eq(c, own) { continue }
+    out.push(c)
+  }
+  out
+}
+
+/// Shortlist of models offered to `user` before typing on `connect_id` (`hub.ts` `modelsFirst`).
+fn connect_models_first(
+  db : sql_db::Db,
+  cfg : base_codec::Json,
+  cloud : base_codec::Json,
+  statuses : Map[String, (base_codec::Json, base_codec::Json)],
+  connect_id : String,
+  user : String,
+  now : Int64,
+) -> Array[ModelCandidate] {
+  let all = connect_models_for(cfg, cloud, statuses, connect_id)
+  if all.length() <= MODEL_CHOICE_FEW_MOST {
+    return all
+  }
+  let home = optional(field(cloud, "workspace"))
+  let mut connect_ws : Option[String] = None
+  let connects = values(prop(cfg, "connects"))
+  for c in connects {
+    if field(c, "id") == connect_id {
+      connect_ws = optional(field(c, "workspace"))
+      break
+    }
+  }
+  let since = now - MODEL_CHOICE_USED_WITHIN_MS
+  let used : Array[ModelUsed] = []
+  if user != "" {
+    for c in connects {
+      let cid = field(c, "id")
+      if cid == "" { continue }
+      match models_used_by(db, "slack:" + cid + ":" + user, since) {
+        Ok(rows) => { for r in rows { used.push(r) } }
+        Err(_) => ()
+      }
+    }
+  }
+  let named = model_named_candidates(cfg, connect_ws, home, statuses)
+  few_models(all, used, named)
+}

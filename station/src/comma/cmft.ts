@@ -22,7 +22,9 @@ import { latest as latestNote } from "../agents/migrations.ts";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { type Hub, newToken } from "../sessions/hub.ts";
-import { allowedIn, runtimeNamed } from "../sessions/config.ts";
+import { allowedIn, type AutoBind, type Connect, type ConnectBind, type DefaultVisibility, runtimeNamed, type Tier, TIERS } from "../sessions/config.ts";
+import { askOf } from "../sessions/model-tiers.ts";
+import { chooseNew, visibilityOf } from "../sessions/visibility.ts";
 import type { LiveMessage } from "../sessions/live.ts";
 import { serves } from "../sessions/pool.ts";
 import { STILLFAIL_SURFACE } from "../store/rows.ts";
@@ -614,11 +616,15 @@ export function resolveChannelInstructions(
 }
 
 const CMFT_APPLIED_TARGET_SIG_KEY = "_applied_target_sig";
+/// The tier a session of a connect's automatic run started on (sessions/model-tiers.ts), kept so a later dispatch goes
+/// on there and a changed automatic run puts it on that tier's run, never asking the decision again.
+const CMFT_AUTO_TIER_KEY = "_auto_tier";
 
 export function mergeSessionMetaJson(
   prevJson: string,
   incoming: Record<string, Json>,
   appliedTargetSig?: string,
+  autoTier?: Tier,
 ): string {
   const merged: Record<string, Json> = {};
   try {
@@ -626,7 +632,7 @@ export function mergeSessionMetaJson(
     if (isPlainObject(prev)) Object.assign(merged, prev);
   } catch {}
   for (const [k, v] of Object.entries(incoming)) {
-    if (k === CMFT_APPLIED_TARGET_SIG_KEY) continue;
+    if (k === CMFT_APPLIED_TARGET_SIG_KEY || k === CMFT_AUTO_TIER_KEY) continue;
     if (v === null || v === undefined) continue;
     if (typeof v === "string" && v === "") continue;
     merged[k] = v;
@@ -634,7 +640,33 @@ export function mergeSessionMetaJson(
   if (appliedTargetSig !== undefined) {
     merged[CMFT_APPLIED_TARGET_SIG_KEY] = appliedTargetSig;
   }
+  if (autoTier !== undefined) merged[CMFT_AUTO_TIER_KEY] = autoTier;
   return JSON.stringify(merged);
+}
+
+/// The tier kept for a session (`_auto_tier`), none where it has none.
+export function readAutoTier(metaJson: string | null | undefined): Tier | null {
+  if (!metaJson) return null;
+  try {
+    const parsed = JSON.parse(metaJson);
+    const tier = isPlainObject(parsed) ? parsed[CMFT_AUTO_TIER_KEY] : undefined;
+    return tier === "low" || tier === "medium" || tier === "high" ? tier : null;
+  } catch {}
+  return null;
+}
+
+/// A connect's bind as a CMFT dispatch reads it (`connectBindFor`): its profiles sorted, so one pool in another order is
+/// the same target (Pion `cp_bind_profiles`).
+export function cmftBindOf(bind: Pick<ConnectBind, "runtime" | "model" | "effort" | "profile" | "profiles">): CmftConnectBind {
+  const { runtime, model, effort, profile, profiles } = bind;
+  const profileIds = profiles && profiles.length > 0 ? [...new Set(profiles)].sort() : profile ? [profile] : null;
+  return { runtime, model: model ?? null, effort: effort ?? null, profileIds };
+}
+
+/// What an automatic run's sessions converge on, whichever tier each took: each tier's target as `msg` resolves it. A
+/// change of a tier's run changes it; the decision model does not.
+export function cmftAutoSignature(targets: Record<Tier, CmftSessionTarget>): string {
+  return JSON.stringify(["auto", ...TIERS.map((t) => cmftTargetSignature(targets[t]))]);
 }
 
 export function readAppliedTargetSig(metaJson: string | null | undefined): string | null {
@@ -758,6 +790,7 @@ type SessionServerEntry = {
   client: McpClient | null;
   tools: UpstreamTool[];
   settled: boolean;
+  failed: boolean;
   connectPromise: Promise<void> | null;
   generation: number;
 };
@@ -983,6 +1016,11 @@ export class CmftConnectRuntime {
   private closed = false;
   private turnSeq = 0;
   private readonly sessionServers = new Map<string, Map<string, SessionServerEntry>>();
+  /// Sessions whose MCP `tools/list` observed zero session-scoped tools while servers were mounted
+  /// (e.g. after a handover race or transient handshake failure) and must reopen once tools arrive.
+  private readonly emptySnapshotServed = new Set<string>();
+  /// Negative cache for sessions with no persisted `session_mcp` so `resolveSessionToolsFor` skips repeated DB reads.
+  private readonly hydratedEmpty = new Set<string>();
   private readonly instructionsCache = new Map<string, string>();
   /// Each CMFT session's `outbound_mode` as last read or written (`hostIsolated`).
   private readonly outboundModeCache = new Map<string, string>();
@@ -1054,11 +1092,13 @@ export class CmftConnectRuntime {
       }
     }
     this.sessionServers.clear();
+    this.emptySnapshotServed.clear();
+    this.hydratedEmpty.clear();
     await Promise.all(closes);
   }
 
-  /// Rehydrates `session_mcp` for CMFT `/v1/connect` sessions already mid-turn across a hot handover (`running = 1`),
-  /// preserving active `cft__*` tools while validating same-origin against the owning connect's configured server URL.
+  /// Rehydrates `session_mcp` for CMFT `/v1/connect` sessions already mid-turn (`running = 1`) or waking with
+  /// pending deliveries across a hot handover, validating same-origin against the owning connect's server URL.
   private hydrateRunningSessionMcps(): void {
     if (!this.deps.connectServerUrl || !this.hasTables()) return;
     try {
@@ -1067,7 +1107,10 @@ export class CmftConnectRuntime {
           `SELECT c.chat_key, c.session_mcp_json, c.connect_id
            FROM cloud_channel_sessions c
            JOIN sessions s ON s.key = c.chat_key
-           WHERE c.transport = 'connect' AND s.running = 1 AND s.archived_at IS NULL AND length(c.session_mcp_json) > 2
+           WHERE c.transport = 'connect'
+             AND s.archived_at IS NULL
+             AND length(c.session_mcp_json) > 2
+             AND (s.running = 1 OR EXISTS (SELECT 1 FROM deliveries d WHERE d.session = c.chat_key AND d.delivered_at IS NULL))
            LIMIT 64`,
         )
         .all() as { chat_key?: string; session_mcp_json?: string; connect_id?: string }[];
@@ -1179,7 +1222,87 @@ export class CmftConnectRuntime {
     return mode === "mcp_only";
   }
 
-  /// Per-session isolated MCP tools (`McpEndpoint.setSessionTools`); a host-isolated session's withholds
+  private hasFailedSessionServer(chatKey: string): boolean {
+    const map = this.sessionServers.get(chatKey);
+    if (!map) return false;
+    for (const entry of map.values()) {
+      if (entry.failed) return true;
+    }
+    return false;
+  }
+
+  /// Lazily mounts persisted `session_mcp_json` for a `/v1/connect` session that has no in-memory servers yet
+  /// (or has a previously failed server to retry after a hot handover or a dispatch that omitted `session_mcp`).
+  private async hydrateSessionMcpFromDb(chatKey: string, waitMs: number, retryFailed = false): Promise<void> {
+    if (!chatKey.startsWith(CLOUD_CHANNEL_CONNECT_PREFIX)) return;
+    if (this.hydratedEmpty.has(chatKey)) return;
+    if (this.sessionServers.has(chatKey) && !(retryFailed && this.hasFailedSessionServer(chatKey))) return;
+    if (!this.deps.connectServerUrl || !this.hasTables()) return;
+    const row = this.loadSessionRow(this.deps.store.db, chatKey);
+    if (!row || row.transport !== "connect" || row.connectId === "" || row.sessionMcpJson.length <= 2) {
+      this.hydratedEmpty.add(chatKey);
+      return;
+    }
+    const serverUrl = this.deps.connectServerUrl(row.connectId);
+    if (!serverUrl) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.sessionMcpJson);
+    } catch {
+      this.hydratedEmpty.add(chatKey);
+      return;
+    }
+    if (!isPlainObject(parsed) || Object.keys(parsed).length === 0) {
+      this.hydratedEmpty.add(chatKey);
+      return;
+    }
+    let validated: ValidatedSessionMcpServer[];
+    try {
+      validated = validateConnectSessionMcp(parsed, serverUrl);
+    } catch {
+      this.hydratedEmpty.add(chatKey);
+      return;
+    }
+    if (validated.length === 0) {
+      this.hydratedEmpty.add(chatKey);
+      return;
+    }
+    await this.syncSessionServers(chatKey, validated, waitMs);
+  }
+
+  /// Async per-session isolated MCP tools for `McpEndpoint.setSessionTools`: hydrates persisted `session_mcp` on
+  /// first access after a handover and awaits any in-flight handshake up to `CMFT_MCP_WAKE_TIMEOUT_MS` so an agent's
+  /// initial `tools/list` never caches an incomplete tool set (e.g. `station_tool` enum missing `cft__*`).
+  async resolveSessionToolsFor(sessionKey: string): Promise<SessionToolsSnapshot> {
+    if (sessionKey.startsWith(CLOUD_CHANNEL_CONNECT_PREFIX)) {
+      if (!this.sessionServers.has(sessionKey)) {
+        await this.hydrateSessionMcpFromDb(sessionKey, CMFT_MCP_WAKE_TIMEOUT_MS);
+      } else {
+        const mounted = this.sessionServers.get(sessionKey);
+        if (mounted) {
+          const pending: Promise<void>[] = [];
+          for (const entry of mounted.values()) {
+            if (!entry.settled && entry.connectPromise) pending.push(entry.connectPromise);
+          }
+          if (pending.length > 0) {
+            await Promise.race([
+              Promise.all(pending),
+              wall.sleep(CMFT_MCP_WAKE_TIMEOUT_MS), // timer: bounded fail-open wait for in-flight session_mcp handshake on tools/list
+            ]);
+          }
+        }
+      }
+    }
+    const snapshot = this.sessionToolsFor(sessionKey);
+    if (this.sessionServers.has(sessionKey) && snapshot.tools.length === 0) {
+      this.emptySnapshotServed.add(sessionKey);
+    } else if (snapshot.tools.length > 0) {
+      this.emptySnapshotServed.delete(sessionKey);
+    }
+    return snapshot;
+  }
+
+  /// Per-session isolated MCP tools (synchronous in-memory snapshot); a host-isolated session's withholds
   /// `HOST_CHAT_TOOLS`.
   sessionToolsFor(sessionKey: string): SessionToolsSnapshot {
     const withheld = this.hostIsolated(sessionKey) ? HOST_CHAT_TOOL_SET : undefined;
@@ -1306,10 +1429,11 @@ export class CmftConnectRuntime {
     }
     if (closes.length > 0) void Promise.all(closes);
 
+    if (validated.length > 0) this.hydratedEmpty.delete(chatKey);
     const pendingConnects: Promise<void>[] = [];
     for (const srv of validated) {
       const existing = map.get(srv.name);
-      if (existing && existing.type === srv.config.type && existing.url === srv.config.url && existing.client) {
+      if (existing && existing.type === srv.config.type && existing.url === srv.config.url && existing.client && !existing.failed) {
         existing.headers = { ...srv.headers };
         existing.client.updateHeaders?.(existing.headers);
         if (!existing.settled && existing.connectPromise) {
@@ -1333,6 +1457,7 @@ export class CmftConnectRuntime {
         client: null,
         tools: [],
         settled: false,
+        failed: false,
         connectPromise: null,
         generation: (existing?.generation ?? 0) + 1,
       };
@@ -1348,13 +1473,19 @@ export class CmftConnectRuntime {
                 void client
                   .listTools()
                   .then((tools) => {
-                    if (entry.generation === gen && entry.client === client) entry.tools = tools;
+                    if (entry.generation === gen && entry.client === client) {
+                      entry.tools = tools;
+                      if (tools.length > 0 && this.emptySnapshotServed.delete(chatKey)) {
+                        void this.deps.hub.notifySessionChanged(chatKey, true).catch(() => {});
+                      }
+                    }
                   })
                   .catch(() => {});
               },
               onExit: () => {
                 if (entry.generation === gen && entry.client === client) {
                   entry.tools = [];
+                  entry.failed = true;
                 }
               },
             },
@@ -1363,17 +1494,22 @@ export class CmftConnectRuntime {
       entry.client = client;
       const p = client
         .connect()
-        .then((tools) => {
+        .then(async (tools) => {
           if (this.closed || entry.generation !== gen || entry.client !== client) {
             void client.close().catch(() => {});
             return;
           }
           entry.tools = tools;
           entry.settled = true;
+          entry.failed = false;
+          if (tools.length > 0 && this.emptySnapshotServed.delete(chatKey)) {
+            await this.deps.hub.notifySessionChanged(chatKey, true).catch(() => {});
+          }
         })
         .catch((error) => {
           if (entry.generation === gen) {
             entry.settled = true;
+            entry.failed = true;
             log.warn("comma", "session-scoped MCP handshake failed", {
               session: chatKey,
               server: srv.name,
@@ -1385,7 +1521,10 @@ export class CmftConnectRuntime {
       map.set(srv.name, entry);
       pendingConnects.push(p);
     }
-    if (map.size === 0) this.sessionServers.delete(chatKey);
+    if (map.size === 0) {
+      this.sessionServers.delete(chatKey);
+      this.emptySnapshotServed.delete(chatKey);
+    }
     if (pendingConnects.length > 0 && waitMs > 0) {
       await Promise.race([
         Promise.all(pendingConnects),
@@ -1395,6 +1534,8 @@ export class CmftConnectRuntime {
   }
 
   removeSessionServers(chatKey: string): void {
+    this.emptySnapshotServed.delete(chatKey);
+    this.hydratedEmpty.delete(chatKey);
     const map = this.sessionServers.get(chatKey);
     if (!map) return;
     this.sessionServers.delete(chatKey);
@@ -1420,20 +1561,23 @@ export class CmftConnectRuntime {
   /// What a dispatch to connect `connectId` runs on when Cue does not say: a Worker's its own (`workerBind`), where it
   /// has one, else the connect's `bind` (a Router's always).
   private connectBindFor(connectId: string, worker: boolean): CmftConnectBind | null {
+    const bind = this.bindOfConnect(connectId, worker);
+    return bind ? cmftBindOf(bind) : null;
+  }
+
+  private bindOfConnect(connectId: string, worker: boolean): ConnectBind | undefined {
+    const found = this.connectOf(connectId);
+    return (worker ? found?.workerBind : undefined) ?? found?.bind;
+  }
+
+  private connectOf(connectId: string): Connect | undefined {
     const connects = this.deps.hub.config().connects;
-    const found = Array.isArray(connects) ? connects.find((c) => c.id === connectId) : undefined;
-    const bind = (worker ? found?.workerBind : undefined) ?? found?.bind;
-    if (!bind) return null;
-    const { runtime, model, effort, profile, profiles } = bind;
-    // Sorted, so one pool in another order is the same target (Pion `cp_bind_profiles`).
-    const profileIds =
-      profiles && profiles.length > 0 ? [...new Set(profiles)].sort() : profile ? [profile] : null;
-    return {
-      runtime,
-      model: model ?? null,
-      effort: effort ?? null,
-      profileIds,
-    };
+    return Array.isArray(connects) ? connects.find((c) => c.id === connectId) : undefined;
+  }
+
+  /// The automatic run of what a dispatch to connect `connectId` runs on (`bind.auto`; a Worker's `workerBind.auto`).
+  private connectAutoFor(connectId: string, worker: boolean): AutoBind | undefined {
+    return this.bindOfConnect(connectId, worker)?.auto;
   }
 
   private inferRuntimeForModel(
@@ -1555,6 +1699,8 @@ export class CmftConnectRuntime {
     targetWs: string,
     validatedMcp: readonly ValidatedSessionMcpServer[] | null,
   ): Promise<void> {
+    // (a session still held for its tier is woken as its tier is put, never on `medium` by a frame sent again)
+    if (this.tierHeld.has(chatKey)) return;
     const thread =
       this.deps.store.sessionHomeThread(chatKey)?.thread ??
       this.deps.store.threadAt(STILLFAIL_SURFACE, "CHAT", chatKey);
@@ -1563,9 +1709,11 @@ export class CmftConnectRuntime {
     if (existingN === null) return;
     if (!this.deps.store.deliveryPending(thread.id, existingN, chatKey)) return;
     const mounted = this.sessionServers.get(chatKey);
-    if (validatedMcp !== null && !mounted) {
+    if (validatedMcp !== null && (!mounted || this.hasFailedSessionServer(chatKey))) {
       await this.syncSessionServers(chatKey, validatedMcp, CMFT_MCP_WAKE_TIMEOUT_MS);
-    } else if (mounted) {
+    } else if (!mounted || this.hasFailedSessionServer(chatKey)) {
+      await this.hydrateSessionMcpFromDb(chatKey, CMFT_MCP_WAKE_TIMEOUT_MS, true);
+    } else {
       const pending: Promise<void>[] = [];
       for (const entry of mounted.values()) {
         if (!entry.settled && entry.connectPromise) pending.push(entry.connectPromise);
@@ -1586,7 +1734,121 @@ export class CmftConnectRuntime {
 
   /// Handles `cmft.dispatch` JSON-RPC requests arriving over a Comma `/v1/connect` socket.
   /// Never requires `STILLFAIL_MANAGED_PROFILES=1`; reuses the workspace's own accounts/models.
+  /// A session's dispatches one at a time, in the order Comma sent them (by chat key: another session's never waits);
+  /// one that failed lets the next go.
+  private readonly dispatching = new Map<string, Promise<void>>();
+  /// New sessions of an automatic run held, their turns waiting, while their tier is asked (model-tiers.ts).
+  private readonly tierHeld = new Map<string, Promise<void>>();
+  /// Each hold's own number: a tier asked under a hold let go meanwhile (a frame naming its runtime or model) is dropped.
+  private readonly tierHolds = new Map<string, number>();
+  private tierHoldsMade = 0;
+
+  /// Once every tier asked now is put and its session let go (tests).
+  async tiersSettled(): Promise<void> {
+    await Promise.all([...this.tierHeld.values()]);
+  }
+
   async dispatch(
+    connectId: string,
+    serverUrl: string,
+    workspace: string | null,
+    params: unknown,
+  ): Promise<{ ok: true; chat_key: string }> {
+    let key = "";
+    try {
+      key = cmftConnectSessionKey(connectId.trim(), parseCmftInbound(params, "mcp_only").threadKey);
+    } catch {}
+    if (key === "") return this.dispatchNow(connectId, serverUrl, workspace, params);
+    const before = this.dispatching.get(key) ?? Promise.resolve();
+    const run = before.then(() => this.dispatchNow(connectId, serverUrl, workspace, params));
+    const settled = run.then(() => {}, () => {});
+    this.dispatching.set(key, settled);
+    void settled.then(() => {
+      if (this.dispatching.get(key) === settled) this.dispatching.delete(key);
+    });
+    return run;
+  }
+
+  /// A new session of an automatic run, made on `medium` and answered at once (Comma waits 3.5 s for the answer): its
+  /// tier asked of its first message, within TIER_DECISION_MS, its turns held meanwhile; it goes on that tier where it
+  /// is still as it was made (no turn, not changed by a person, not archived), then its pending input is delivered.
+  /// Its listing asked with its tier where its connect's `visibility` is `auto` (sessions/visibility.ts), and the chat
+  /// `thread` kept out of the lists where so decided.
+  private async tierThenWake(chatKey: string, cid: string, auto: AutoBind, targets: Record<Tier, CmftSessionTarget>, text: string, targetWs: string, made: SessionRow, wake: () => void, visibility: DefaultVisibility, thread: number): Promise<void> {
+    // (held before anything is awaited: a dispatch after it delivers nothing of its own until this lets it go)
+    const hold = ++this.tierHoldsMade;
+    this.tierHolds.set(chatKey, hold);
+    this.tierHeld.set(chatKey, Promise.resolve());
+    const mine = () => this.tierHolds.get(chatKey) === hold;
+    try {
+      const both = await this.chooseNew(auto.decisionModel, targetWs, text, true, visibility);
+      const choice = both.tier!;
+      // (its listing came within its deadline whatever became of its tier: a frame naming a model drops the tier alone)
+      if (both.hidden) this.hideNew(chatKey, thread);
+      if (!mine()) {
+        log.info("cmft", "automatic run's tier dropped", { chat: chatKey, tier: choice.tier });
+        return;
+      }
+      log.info("cmft", "automatic run's tier chosen", { chat: chatKey, tier: choice.tier, ...(choice.decided ? {} : { fallback: choice.why }) });
+      if (choice.tier !== "medium") this.putOnTier(chatKey, choice.tier, targets[choice.tier], targetWs, made);
+    } catch (error) {
+      log.warn("cmft", "automatic run's tier not put", { chat: chatKey, error: (error as Error).message });
+    } finally {
+      if (mine()) {
+        this.tierHolds.delete(chatKey);
+        this.tierHeld.delete(chatKey);
+        // (the station stopping or the session gone meanwhile: its input stays pending for the next to take up)
+        try {
+          wake();
+        } catch (error) {
+          log.warn("cmft", "automatic run's held session not woken", { chat: chatKey, error: (error as Error).message });
+        }
+      }
+    }
+  }
+
+  /// A new session's tier and listing (sessions/visibility.ts), asked of decision model `model` (none: none usable).
+  /// Never fails: no transport to be had is none usable.
+  private chooseNew(model: string | undefined, targetWs: string, text: string, tier: boolean, visibility: DefaultVisibility) {
+    let transport: ReturnType<Hub["decisionTransport"]> | undefined;
+    try {
+      transport = model === undefined ? undefined : this.deps.hub.decisionTransport(model, targetWs || null);
+    } catch (error) {
+      log.warn("cmft", "no decision model for a new session", { error: (error as Error).message });
+      transport = undefined;
+    }
+    return chooseNew(text, { tier, visibility }, askOf(transport), this.deps.hub.clock);
+  }
+
+  /// Chat `thread` of new session `chatKey` kept out of the lists (store.ts `hideNew`); a failure only said.
+  private hideNew(chatKey: string, thread: number): void {
+    try {
+      this.deps.store.hideNew(thread);
+    } catch (error) {
+      log.warn("cmft", "new session not kept out of the lists", { chat: chatKey, error: (error as Error).message });
+    }
+  }
+
+  /// A session held for its tier let go at once, its tier no longer asked (a frame that names its runtime or model).
+  private letTierGo(chatKey: string): void {
+    if (!this.tierHolds.delete(chatKey)) return;
+    this.tierHeld.delete(chatKey);
+    log.info("cmft", "automatic run's tier let go", { chat: chatKey });
+  }
+
+  private putOnTier(chatKey: string, tier: Tier, target: CmftSessionTarget, targetWs: string, made: SessionRow): void {
+    const now = this.deps.store.getSession(chatKey);
+    if (now === null || now.archivedAt !== null || now.runtime !== made.runtime || now.model !== made.model || now.effort !== made.effort || now.profile !== made.profile) return;
+    if (this.deps.store.db.prepare("SELECT 1 FROM turns WHERE session_key = ?1 LIMIT 1").get(chatKey) !== undefined) return;
+    const picked = this.pickRuntimeAndProfile(targetWs || null, target.runtime, target.model, target.profileIds);
+    const effort = this.resolveAllowedEffort(targetWs || null, picked.runtime, picked.model, target.effort, picked.profileId);
+    this.deps.store.setSessionRuntime(chatKey, picked.runtime, picked.profileId, picked.profilePinned, picked.model, effort, now.fast, now.context, picked.profiles);
+    this.deps.store.db
+      .prepare("UPDATE cloud_channel_sessions SET meta_json = json_set(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$._auto_tier', ?1) WHERE chat_key = ?2")
+      .run(tier, chatKey);
+  }
+
+  private async dispatchNow(
     connectId: string,
     serverUrl: string,
     workspace: string | null,
@@ -1638,11 +1900,29 @@ export class CmftConnectRuntime {
       throw new Error("channel_inbound: duplicate id belongs to another session");
     }
 
-    const connectBind = this.connectBindFor(cid, isCmftWorker(msg));
-    const target = resolveCmftConnectTarget(msg, connectBind, (model, preferredRuntime) =>
-      this.inferRuntimeForModel(targetWs || null, model, preferredRuntime),
-    );
-    const nextTargetSig = cmftTargetSignature(target);
+    const worker = isCmftWorker(msg);
+    const connectBind = this.connectBindFor(cid, worker);
+    const infer = (model: string, preferredRuntime: string) => this.inferRuntimeForModel(targetWs || null, model, preferredRuntime);
+    // A connect's automatic run, where Cue names no runtime or model: a new session's tier asked of its first message
+    // (model-tiers.ts, `medium` failing open), an existing one's the tier it started on (`medium` for one from before).
+    const auto = msg.runtime.trim() === "" && msg.model.trim() === "" ? this.connectAutoFor(cid, worker) : undefined;
+    // (a frame naming its runtime or model wins over a tier still asked for its session: let go, the answer dropped)
+    if (auto === undefined && (msg.runtime.trim() !== "" || msg.model.trim() !== "")) this.letTierGo(chatKey);
+    let autoTier: Tier | undefined;
+    let tiering: { auto: AutoBind; targets: Record<Tier, CmftSessionTarget> } | null = null;
+    let target: CmftSessionTarget;
+    let nextTargetSig: string;
+    if (auto !== undefined) {
+      // (a new one made on `medium` and held for its tier after the answer: tierThenWake)
+      autoTier = existingSrow === null ? "medium" : (readAutoTier(existingCcRow?.metaJson) ?? "medium");
+      const targets = Object.fromEntries(TIERS.map((t) => [t, resolveCmftConnectTarget(msg, cmftBindOf(auto.tiers[t]), infer)])) as Record<Tier, CmftSessionTarget>;
+      if (existingSrow === null) tiering = { auto, targets };
+      target = targets[autoTier];
+      nextTargetSig = cmftAutoSignature(targets);
+    } else {
+      target = resolveCmftConnectTarget(msg, connectBind, infer);
+      nextTargetSig = cmftTargetSignature(target);
+    }
     const prevTargetSig = readAppliedTargetSig(existingCcRow?.metaJson);
     const targetSigChanged = prevTargetSig !== nextTargetSig;
     const now = this.deps.store.now();
@@ -1888,7 +2168,7 @@ export class CmftConnectRuntime {
           const nextMcpJson =
             msg.sessionMcp !== null ? JSON.stringify(msg.sessionMcp) : (prev?.sessionMcpJson ?? "{}");
           const appliedSig = targetApplied ? nextTargetSig : converged ? "" : (prevTargetSig ?? undefined);
-          const nextMetaJson = mergeSessionMetaJson(prev?.metaJson ?? "{}", msg.metadata, appliedSig);
+          const nextMetaJson = mergeSessionMetaJson(prev?.metaJson ?? "{}", msg.metadata, appliedSig, autoTier);
           db.prepare(
             `INSERT INTO cloud_channel_sessions
                (chat_key, thread_key, outbound_mode, context_rev, system_instructions, session_mcp_json, meta_json, transport, connect_id, updated_at)
@@ -1955,14 +2235,46 @@ export class CmftConnectRuntime {
 
     // Mount/refresh per-session MCP BEFORE waking the actor so turn 1 has `cft__*` tools ready.
     if (validatedMcp !== null) {
+      this.hydratedEmpty.delete(chatKey);
       await this.syncSessionServers(chatKey, validatedMcp, CMFT_MCP_WAKE_TIMEOUT_MS);
+    } else if (!this.sessionServers.has(chatKey) || this.hasFailedSessionServer(chatKey)) {
+      await this.hydrateSessionMcpFromDb(chatKey, CMFT_MCP_WAKE_TIMEOUT_MS, true);
     }
 
-    // Wake the actor for the atomically persisted pending delivery (`retryPending: true`).
-    this.deps.hub.deliver(threadId, entryN, [chatKey], displayText, {
-      retryPending: true,
-      workspace: targetWs || null,
-    });
+    // Wake the actor for the atomically persisted pending delivery (`retryPending: true`): a session held for its tier
+    // once its tier is put (its input meanwhile kept pending, delivered then).
+    const wake = () =>
+      this.deps.hub.deliver(threadId, entryN, [chatKey], displayText, {
+        retryPending: true,
+        workspace: targetWs || null,
+      });
+    // A new session's listing (sessions/visibility.ts, a Router's always shown): kept out of the lists at once (`hide`),
+    // or asked of its first message after the answer (`auto`), with its tier where it waits for one.
+    const visibility = existedBefore ? "show" : visibilityOf(this.connectOf(cid) ?? { kind: "comma" as const }, worker);
+    if (visibility === "hide") this.hideNew(chatKey, threadId);
+    const made = tiering !== null && !existedBefore ? this.deps.store.getSession(chatKey) : null;
+    if (tiering !== null && made !== null) {
+      const asked = this.tierThenWake(chatKey, cid, tiering.auto, tiering.targets, promptText, targetWs, made, wake, visibility, threadId).catch((error) => {
+        log.warn("cmft", "automatic run's tier failed", { chat: chatKey, error: (error as Error).message });
+      });
+      if (this.tierHeld.has(chatKey)) this.tierHeld.set(chatKey, asked);
+    } else {
+      if (visibility === "auto") {
+        let first: string | undefined;
+        try {
+          first = this.deps.hub.firstDecisionModel?.(targetWs || null);
+        } catch (error) {
+          log.warn("cmft", "no decision model for a new session", { chat: chatKey, error: (error as Error).message });
+        }
+        void this.chooseNew(first, targetWs, promptText, false, visibility)
+          .then((choice) => {
+            log.info("cmft", "new session's listing decided", { chat: chatKey, hidden: choice.hidden, ...(choice.listed?.decided ? {} : { fallback: choice.listed?.why ?? "" }) });
+            if (choice.hidden) this.hideNew(chatKey, threadId);
+          })
+          .catch((error) => log.warn("cmft", "new session's listing not decided", { chat: chatKey, error: (error as Error).message }));
+      }
+      if (!this.tierHeld.has(chatKey)) wake();
+    }
     return { ok: true, chat_key: chatKey };
   }
 

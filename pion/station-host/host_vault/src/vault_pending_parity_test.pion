@@ -1,0 +1,439 @@
+import "base_codec"
+import "builders_vault"
+import "host_runtime"
+import "js_json"
+import "lock"
+import "sql_db"
+
+fn vp_ok[T](r : Result[T, sql_db::SqlError], label : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(label + ": " + e.message)
+  }
+}
+
+fn vp_db() -> sql_db::Db {
+  let db = vp_ok(sql_db::Db::create(":memory:"), "open mem")
+  vp_ok(db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sessions")
+  vp_ok(db.exec("CREATE TABLE vault_member_lookup (ws TEXT NOT NULL, sub TEXT NOT NULL, vault TEXT NOT NULL, PRIMARY KEY (ws, sub, vault)) WITHOUT ROWID"), "vml")
+  vp_ok(db.exec("CREATE TABLE vault_member_backfill (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID"), "vmb")
+  vp_ok(db.exec("CREATE TABLE vault_member_audit_v2 (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID"), "vma2")
+  vp_ok(db.exec("CREATE TABLE vault_member_type_audit_v3 (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID"), "vma3")
+  vp_ok(db.exec("CREATE TABLE vault_member_nul_audit_v4 (ws TEXT PRIMARY KEY, after_id TEXT, done INTEGER NOT NULL) WITHOUT ROWID"), "vma4")
+  vp_ok(db.exec("CREATE TABLE vault_member_invalid (ws TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (ws, id)) WITHOUT ROWID"), "vmi")
+  vp_ok(ensure_vault_use_index_schema(db), "ensure schema")
+  db
+}
+
+fn vp_mark_members_ready(db : sql_db::Db, ws : String) -> Unit {
+  let _ = vp_ok(db.run("INSERT OR REPLACE INTO vault_member_backfill(ws,after_id,done) VALUES(?,NULL,1)", [text(ws)]), "vmb")
+  let _ = vp_ok(db.run("INSERT OR REPLACE INTO vault_member_audit_v2(ws,after_id,done) VALUES(?,NULL,1)", [text(ws)]), "vma2")
+  let _ = vp_ok(db.run("INSERT OR REPLACE INTO vault_member_type_audit_v3(ws,after_id,done) VALUES(?,NULL,1)", [text(ws)]), "vma3")
+  let _ = vp_ok(db.run("INSERT OR REPLACE INTO vault_member_nul_audit_v4(ws,after_id,done) VALUES(?,NULL,1)", [text(ws)]), "vma4")
+}
+
+fn vp_put_req(db : sql_db::Db, ws : String, id : String, session : String, status : String, body : String) -> Unit {
+  let _ = vp_ok(
+    db.run(
+      "INSERT OR REPLACE INTO vault_requests(ws,id,session,status,body) VALUES(?,?,?,?,?)",
+      [text(ws), text(id), text(session), text(status), text(body)],
+    ),
+    "put req " + id,
+  )
+}
+
+fn vp_req_ids(reqs : Array[js_json::JValue]) -> Array[String] {
+  let out : Array[String] = []
+  for r in reqs {
+    out.push(js_json::text(jval_str_units(r.get("id"))))
+  }
+  out
+}
+
+fn vp_member(ws : String, sub : String, email : String) -> Member {
+  Member::{ workspace: ws, sub: sub, email: email, role: "owner", device: "d1", lock_base: None, lock_proof: None }
+}
+
+fn vp_total_changes(db : sql_db::Db) -> Int {
+  match db.first("SELECT total_changes() AS n", []) {
+    Ok(Some(r)) => match r.get("n") { Some(Num(n, _)) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+}
+
+fn vp_measure_pending(db : sql_db::Db, ws : String, m : Member, locked : Bool, now : Int64) -> (Array[String], Int, Int) {
+  let mut total_steps = 0
+  let mut req_table_scans = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    total_steps = total_steps + vm_steps
+    if sql.contains("FROM vault_requests WHERE") {
+      req_table_scans = req_table_scans + 1
+    }
+  }))
+  let reqs = vp_ok(pending_requests(db, ws, m, locked, now), "pending_requests")
+  db.set_query_observer(None)
+  (vp_req_ids(reqs), total_steps, req_table_scans)
+}
+
+test "parity(vault-pending-index): live triggers guard unprepared ws, skip box-only rewrite, follow behind-cursor writes" {
+  let db = vp_db()
+  let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w_unprep','t1','a@x',NULL)", []), "s1")
+  let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s2','w_live','t2','a@x',NULL)", []), "s2")
+
+  // 1. Unprepared workspace does not populate vault_pending_lookup and can update unreadable old body.
+  vp_put_req(db, "w_unprep", "r_bad", "s1", "pending", "{not-json")
+  debug_assert(db.first("SELECT 1 FROM vault_pending_lookup WHERE ws='w_unprep'", []).unwrap_or(None).is_none(), "unprepared ws writes no lookup")
+  let _ = vp_ok(db.run("UPDATE vault_requests SET body='{still-bad' WHERE ws='w_unprep' AND id='r_bad'", []), "update unreadable in unprepared ws")
+
+  // 2. Seed 40 pending requests in w_live, run 1 bounded batch, then mutate BEHIND cursor (r000) and verify live trigger.
+  vp_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<40 {
+      let id = "r" + mi_pad3(i)
+      vp_put_req(db, "w_live", id, "s2", "pending", "{\"ws\":\"w_live\",\"id\":\"" + id + "\",\"session\":\"s2\",\"vault\":\"plain\",\"owner\":\"alice@x\",\"at\":1000,\"box\":\"b1\",\"status\":\"pending\"}")
+    }
+    Ok(())
+  }), "seed 40")
+  let done1 = match builders_vault::backfill_pending_preparation(db, text("w_live"), false, true) {
+    Ok(b) => b
+    Err(_) => panic("batch 1")
+  }
+  debug_assert(!done1, "first batch of 40 is incomplete")
+  // Behind-cursor update: r000 box-only change must NOT rewrite vault_pending_lookup (total_changes delta == 1).
+  let before_changes = vp_total_changes(db)
+  let _ = vp_ok(
+    db.run(
+      "UPDATE vault_requests SET body=? WHERE ws='w_live' AND id='r000'",
+      [text("{\"ws\":\"w_live\",\"id\":\"r000\",\"session\":\"s2\",\"vault\":\"plain\",\"owner\":\"alice@x\",\"at\":1000,\"box\":\"b2\",\"status\":\"pending\"}")],
+    ),
+    "box-only update",
+  )
+  debug_assert(vp_total_changes(db) - before_changes == 1, "box-only update must not rewrite vault_pending_lookup")
+
+  // Behind-cursor update changing decider (owner -> bob@x) MUST update vault_pending_lookup via live trigger.
+  let _ = vp_ok(
+    db.run(
+      "UPDATE vault_requests SET body=? WHERE ws='w_live' AND id='r000'",
+      [text("{\"ws\":\"w_live\",\"id\":\"r000\",\"session\":\"s2\",\"vault\":\"plain\",\"owner\":\"bob@x\",\"at\":1000,\"box\":\"b2\",\"status\":\"pending\"}")],
+    ),
+    "decider update",
+  )
+  let dec0 = match db.first("SELECT decider FROM vault_pending_lookup WHERE ws='w_live' AND id='r000'", []) {
+    Ok(Some(r)) => row_text(r, "decider")
+    _ => ""
+  }
+  debug_assert(dec0 == "bob@x", "live trigger updated behind-cursor decider to bob@x")
+
+  // Behind-cursor delete removes lookup row immediately.
+  let _ = vp_ok(db.run("DELETE FROM vault_requests WHERE ws='w_live' AND id='r001'", []), "delete r001")
+  debug_assert(db.first("SELECT 1 FROM vault_pending_lookup WHERE ws='w_live' AND id='r001'", []).unwrap_or(None).is_none(), "live delete trigger removed r001")
+
+  while match builders_vault::backfill_pending_preparation(db, text("w_live"), false, true) {
+    Ok(d) => !d
+    Err(_) => panic("finish backfill")
+  } {}
+  let bob = vp_member("w_live", "sub_bob", "bob@x")
+  let (bob_ids, _, scans) = vp_measure_pending(db, "w_live", bob, false, 1100L)
+  debug_assert(scans == 0, "prepared pending query uses indexed lookup")
+  debug_assert(bob_ids == ["r000"], "bob sees only r000 updated via live trigger")
+  db.close()
+}
+
+test "parity(vault-json-path-guard): NUL-suffixed keys keep actual field and cannot hide overdue expiry" {
+  let db = vp_db()
+  let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w','t1','alice@x',NULL)", []), "s1")
+  // Prepare workspace first so live NUL triggers are active.
+  while match builders_vault::backfill_pending_preparation(db, text("w"), false, true) {
+    Ok(d) => !d
+    Err(_) => panic("prep")
+  } {}
+  // 1. NUL-suffixed owner key written AFTER preparation: SQLite json_extract sees first "owner\u0000" = wrong,
+  //    but real JS/js_json sees "owner" = "alice@x".
+  vp_put_req(
+    db,
+    "w",
+    "r_nul_owner",
+    "s1",
+    "pending",
+    "{\"ws\":\"w\",\"id\":\"r_nul_owner\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\\u0000\":\"bob@x\",\"owner\":\"alice@x\",\"at\":1000,\"status\":\"pending\"}",
+  )
+  debug_assert(db.first("SELECT 1 FROM vault_pending_nul_v3 WHERE ws='w' AND id='r_nul_owner'", []).unwrap_or(None).is_some(), "live NUL trigger flagged r_nul_owner")
+
+  // 2. NUL-suffixed `at` key cannot hide an overdue request (actual at=100, fake at\u0000=999999999).
+  vp_put_req(
+    db,
+    "w",
+    "r_nul_overdue",
+    "s1",
+    "pending",
+    "{\"ws\":\"w\",\"id\":\"r_nul_overdue\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"bob@x\",\"at\\u0000\":999999999,\"at\":100,\"status\":\"pending\"}",
+  )
+  let alice = vp_member("w", "sub_alice", "alice@x")
+  let (ids, _, scans) = vp_measure_pending(db, "w", alice, false, 100000L)
+  debug_assert(scans == 0, "indexed query with NUL markers")
+  debug_assert(ids == [], "r_nul_owner expired at 100000? wait: 1000+86400=87400 <= 100000")
+  // Verify r_nul_overdue was settled to status='expired' despite NUL-suffixed time key!
+  let st_overdue = match db.first("SELECT status FROM vault_requests WHERE ws='w' AND id='r_nul_overdue'", []) {
+    Ok(Some(r)) => row_text(r, "status")
+    _ => ""
+  }
+  debug_assert(st_overdue == "expired", "overdue request with NUL time key settled to expired")
+
+  // 3. Fresh NUL-suffixed owner request at now=100000 is visible to alice@x, not bob@x.
+  vp_put_req(
+    db,
+    "w",
+    "r_nul_live",
+    "s1",
+    "pending",
+    "{\"ws\":\"w\",\"id\":\"r_nul_live\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\\u0000\":\"bob@x\",\"owner\":\"alice@x\",\"at\":99000,\"status\":\"pending\"}",
+  )
+  let (alice_live, _, _) = vp_measure_pending(db, "w", alice, false, 100000L)
+  let bob = vp_member("w", "sub_bob", "bob@x")
+  let (bob_live, _, _) = vp_measure_pending(db, "w", bob, false, 100000L)
+  debug_assert(alice_live == ["r_nul_live"], "alice sees NUL-suffixed owner request")
+  debug_assert(bob_live == [], "bob does not see alice's NUL-suffixed owner request")
+  db.close()
+}
+
+test "parity(vault-pending-bounded): O(1) vm_steps over 40 vs 400 decided/other-owner rows, vault cache, overdue & archive expiry" {
+  let run_scale = fn(n_noise : Int) -> Int {
+    let db = vp_db()
+    let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s_live','w','t1','alice@x',NULL)", []), "s_live")
+    let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s_arch','w','t2','alice@x',500)", []), "s_arch")
+    let _ = vp_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w','v1',1,?)", [text("{\"id\":\"v1\",\"members\":[\"sub_alice\"]}")]), "v1")
+    let _ = vp_ok(db.run("INSERT INTO vault_member_lookup(ws,sub,vault) VALUES('w','sub_alice','v1')", []), "vml v1")
+    vp_mark_members_ready(db, "w")
+    vp_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 0..<n_noise {
+        let did = "d_" + mi_pad3(i)
+        vp_put_req(db, "w", did, "s_live", "granted", "{\"ws\":\"w\",\"id\":\"" + did + "\",\"session\":\"s_live\",\"vault\":\"plain\",\"owner\":\"alice@x\",\"at\":50000,\"status\":\"granted\"}")
+        let oid = "o_" + mi_pad3(i)
+        vp_put_req(db, "w", oid, "s_live", "pending", "{\"ws\":\"w\",\"id\":\"" + oid + "\",\"session\":\"s_live\",\"vault\":\"plain\",\"owner\":\"other@x\",\"at\":50000,\"status\":\"pending\"}")
+      }
+      // 2 waiting requests in v1 for alice, 1 overdue request for other, 1 archived-session request
+      vp_put_req(db, "w", "r_v1_a", "s_live", "pending", "{\"ws\":\"w\",\"id\":\"r_v1_a\",\"session\":\"s_live\",\"vault\":\"v1\",\"at\":50000,\"status\":\"pending\"}")
+      vp_put_req(db, "w", "r_v1_b", "s_live", "pending", "{\"ws\":\"w\",\"id\":\"r_v1_b\",\"session\":\"s_live\",\"vault\":\"v1\",\"at\":50000,\"status\":\"pending\"}")
+      vp_put_req(db, "w", "r_other_old", "s_live", "pending", "{\"ws\":\"w\",\"id\":\"r_other_old\",\"session\":\"s_live\",\"vault\":\"plain\",\"owner\":\"other@x\",\"at\":10,\"status\":\"pending\"}")
+      vp_put_req(db, "w", "r_arch_pend", "s_arch", "pending", "{\"ws\":\"w\",\"id\":\"r_arch_pend\",\"session\":\"s_arch\",\"vault\":\"plain\",\"owner\":\"alice@x\",\"at\":1000,\"status\":\"pending\"}")
+      Ok(())
+    }), "seed noise")
+    while match builders_vault::backfill_pending_preparation(db, text("w"), true, true) {
+      Ok(d) => !d
+      Err(_) => panic("backfill")
+    } {}
+    // Expire archived session via indexed lookup first and verify vm_steps bounded.
+    let expired_arch = vp_ok(expire_session_pending(db, "s_arch"), "expire_session_pending")
+    debug_assert(expired_arch == 1, "archived session pending request expired immediately")
+    // Measure pending_requests for alice: must check vault v1 at most once and expire r_other_old!
+    let mut vault_reads = 0
+    let mut total_steps = 0
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+      total_steps = total_steps + vm_steps
+      if sql.contains("FROM vaults WHERE") { vault_reads = vault_reads + 1 }
+    }))
+    let alice = vp_member("w", "sub_alice", "alice@x")
+    let reqs = vp_ok(pending_requests(db, "w", alice, true, 90000L), "pending alice")
+    db.set_query_observer(None)
+    let ids = vp_req_ids(reqs)
+    debug_assert(ids == ["r_v1_a", "r_v1_b"], "alice sees both v1 requests")
+    debug_assert(vault_reads == 1, "member vault v1 read once despite 2 pending requests, got " + vault_reads.to_string())
+    let old_st = match db.first("SELECT status FROM vault_requests WHERE ws='w' AND id='r_other_old'", []) {
+      Ok(Some(r)) => row_text(r, "status")
+      _ => ""
+    }
+    debug_assert(old_st == "expired", "reading prepared list expired other person's overdue request")
+    db.close()
+    total_steps
+  }
+  let steps_40 = run_scale(40)
+  let steps_400 = run_scale(400)
+  // 10x more decided + other-owner rows must NOT cause linear vm_steps growth!
+  debug_assert(steps_400 <= steps_40 * 2 + 500, "pending_requests vm_steps bounded: 40=" + steps_40.to_string() + " 400=" + steps_400.to_string())
+}
+
+test "parity(vault-pending-duplicate): duplicate keys follow last value, live add/remove updates list, orphan marker ignored" {
+  let db = vp_db()
+  let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w','t1','alice@x',NULL)", []), "s1")
+  while match builders_vault::backfill_pending_preparation(db, text("w"), false, true) {
+    Ok(d) => !d
+    Err(_) => panic("prep")
+  } {}
+  // Insert with duplicate owner (first=bob@x, last=alice@x): live trigger flags duplicate_v2.
+  vp_put_req(
+    db,
+    "w",
+    "r_dup",
+    "s1",
+    "pending",
+    "{\"ws\":\"w\",\"id\":\"r_dup\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"bob@x\",\"owner\":\"alice@x\",\"at\":1000,\"status\":\"pending\"}",
+  )
+  debug_assert(db.first("SELECT 1 FROM vault_pending_duplicates_v2 WHERE ws='w' AND id='r_dup'", []).unwrap_or(None).is_some(), "duplicate flagged")
+  let alice = vp_member("w", "sub_alice", "alice@x")
+  let bob = vp_member("w", "sub_bob", "bob@x")
+  let (a1, _, _) = vp_measure_pending(db, "w", alice, false, 1100L)
+  let (b1, _, _) = vp_measure_pending(db, "w", bob, false, 1100L)
+  debug_assert(a1 == ["r_dup"] && b1 == [], "duplicate owner follows last value (alice)")
+
+  // Remove duplicate while keeping SQLite's first value (bob@x): live trigger clears duplicate_v2 and updates list!
+  let _ = vp_ok(
+    db.run(
+      "UPDATE vault_requests SET body=? WHERE ws='w' AND id='r_dup'",
+      [text("{\"ws\":\"w\",\"id\":\"r_dup\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"bob@x\",\"at\":1000,\"status\":\"pending\"}")],
+    ),
+    "remove duplicate",
+  )
+  debug_assert(db.first("SELECT 1 FROM vault_pending_duplicates_v2 WHERE ws='w' AND id='r_dup'", []).unwrap_or(None).is_none(), "duplicate marker cleared")
+  let (a2, _, _) = vp_measure_pending(db, "w", alice, false, 1100L)
+  let (b2, _, _) = vp_measure_pending(db, "w", bob, false, 1100L)
+  debug_assert(a2 == [] && b2 == ["r_dup"], "removing duplicate flips owner to bob")
+
+  // Orphan marker (status != 'pending') must never be returned.
+  let _ = vp_ok(db.run("INSERT OR REPLACE INTO vault_pending_duplicates_v2(ws,id) VALUES('w','r_orphan')", []), "orphan marker")
+  vp_put_req(db, "w", "r_orphan", "s1", "granted", "{\"ws\":\"w\",\"id\":\"r_orphan\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"alice@x\",\"at\":1000,\"status\":\"granted\"}")
+  let (a3, _, _) = vp_measure_pending(db, "w", alice, false, 1100L)
+  debug_assert(a3 == [], "orphan duplicate marker ignored")
+  db.close()
+}
+
+test "parity(vault-pending-unicode): end-to-end locked and unlocked pending_requests_u16 preserve lone surrogates" {
+  let db = vp_db()
+  let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w','t1','u',NULL)", []), "s1")
+  // Seed vaults with lone-surrogate member subs (0xD800, 0xDC00) and replacement char (0xFFFD).
+  let _ = vp_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w','v_hi',1,'{\"id\":\"v_hi\",\"members\":[\"sub_\\ud800\"]}')", []), "v_hi")
+  let _ = vp_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w','v_lo',1,'{\"id\":\"v_lo\",\"members\":[\"sub_\\udc00\"]}')", []), "v_lo")
+  let _ = vp_ok(db.run("INSERT INTO vaults(ws,id,seq,body) VALUES('w','v_rep',1,'{\"id\":\"v_rep\",\"members\":[\"sub_\\ufffd\"]}')", []), "v_rep")
+  let _ = vp_ok(db.run("INSERT INTO vault_member_lookup(ws,sub,vault) VALUES('w',?,'v_rep')", [text("sub_" + js_json::text([0xFFFD]))]), "vml v_rep")
+  vp_mark_members_ready(db, "w")
+
+  // Unlocked (plain) requests with lone-surrogate emails vs U+FFFD
+  vp_put_req(db, "w", "p_hi", "s1", "pending", "{\"ws\":\"w\",\"id\":\"p_hi\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"\\ud800@x\",\"at\":1000,\"status\":\"pending\"}")
+  vp_put_req(db, "w", "p_lo", "s1", "pending", "{\"ws\":\"w\",\"id\":\"p_lo\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"\\udc00@x\",\"at\":1000,\"status\":\"pending\"}")
+  vp_put_req(db, "w", "p_rep", "s1", "pending", "{\"ws\":\"w\",\"id\":\"p_rep\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"\\ufffd@x\",\"at\":1000,\"status\":\"pending\"}")
+  // Locked (vault) requests
+  vp_put_req(db, "w", "m_hi", "s1", "pending", "{\"ws\":\"w\",\"id\":\"m_hi\",\"session\":\"s1\",\"vault\":\"v_hi\",\"at\":1000,\"status\":\"pending\"}")
+  vp_put_req(db, "w", "m_lo", "s1", "pending", "{\"ws\":\"w\",\"id\":\"m_lo\",\"session\":\"s1\",\"vault\":\"v_lo\",\"at\":1000,\"status\":\"pending\"}")
+  vp_put_req(db, "w", "m_rep", "s1", "pending", "{\"ws\":\"w\",\"id\":\"m_rep\",\"session\":\"s1\",\"vault\":\"v_rep\",\"at\":1000,\"status\":\"pending\"}")
+
+  while match builders_vault::backfill_pending_preparation(db, text("w"), true, true) {
+    Ok(d) => !d
+    Err(_) => panic("prep")
+  } {}
+
+  let sub_hi : Array[Int] = [115, 117, 98, 95, 0xD800]
+  let sub_lo : Array[Int] = [115, 117, 98, 95, 0xDC00]
+  let sub_rep : Array[Int] = [115, 117, 98, 95, 0xFFFD]
+  let email_hi : Array[Int] = [0xD800, 64, 120]
+  let email_lo : Array[Int] = [0xDC00, 64, 120]
+  let email_rep : Array[Int] = [0xFFFD, 64, 120]
+
+  // Unlocked queries
+  let u_hi = vp_req_ids(vp_ok(pending_requests_u16(db, "w", sub_hi, email_hi, false, 1100L), "u_hi"))
+  let u_lo = vp_req_ids(vp_ok(pending_requests_u16(db, "w", sub_lo, email_lo, false, 1100L), "u_lo"))
+  let u_rep = vp_req_ids(vp_ok(pending_requests_u16(db, "w", sub_rep, email_rep, false, 1100L), "u_rep"))
+  debug_assert(u_hi == ["p_hi"], "unlocked 0xD800 matches only p_hi")
+  debug_assert(u_lo == ["p_lo"], "unlocked 0xDC00 matches only p_lo")
+  debug_assert(u_rep == ["p_rep"], "unlocked 0xFFFD matches only p_rep")
+
+  // Locked queries
+  let l_hi = vp_req_ids(vp_ok(pending_requests_u16(db, "w", sub_hi, email_hi, true, 1100L), "l_hi"))
+  let l_lo = vp_req_ids(vp_ok(pending_requests_u16(db, "w", sub_lo, email_lo, true, 1100L), "l_lo"))
+  let l_rep = vp_req_ids(vp_ok(pending_requests_u16(db, "w", sub_rep, email_rep, true, 1100L), "l_rep"))
+  debug_assert(l_hi == ["m_hi", "p_hi"], "locked 0xD800 matches only m_hi + p_hi")
+  debug_assert(l_lo == ["m_lo", "p_lo"], "locked 0xDC00 matches only m_lo + p_lo")
+  debug_assert(l_rep == ["m_rep", "p_rep"], "locked 0xFFFD matches only m_rep + p_rep")
+  db.close()
+}
+
+test "parity(vault-pending-bounded): production GET /requests auto-enqueues VaultActor prepare_pending without manual backfill" {
+  let (dir, path) = p3_wal_dir("auto_pend_prep")
+  let db = vp_ok(sql_db::Db::create(path), "create db")
+  vp_ok(db.exec("PRAGMA journal_mode=WAL"), "wal")
+  vp_ok(db.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY, ws TEXT, token TEXT, created_by TEXT, archived_at INTEGER)"), "sessions")
+  vp_ok(ensure_vault_use_index_schema(db), "schema")
+  let _ = vp_ok(db.run("INSERT INTO sessions(key,ws,token,created_by,archived_at) VALUES('s1','w_auto','t1','alice@x',NULL)", []), "s1")
+  // Seed 120 decided/other-owner rows + 1 live pending row for alice (multi-batch > 32, NEVER manually backfilled!)
+  vp_ok(db.tx(fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<120 {
+      let did = "d_" + mi_pad3(i)
+      vp_put_req(db, "w_auto", did, "s1", "granted", "{\"ws\":\"w_auto\",\"id\":\"" + did + "\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"alice@x\",\"at\":50000,\"status\":\"granted\"}")
+      let oid = "o_" + mi_pad3(i)
+      vp_put_req(db, "w_auto", oid, "s1", "pending", "{\"ws\":\"w_auto\",\"id\":\"" + oid + "\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"other@x\",\"at\":50000,\"status\":\"pending\"}")
+    }
+    vp_put_req(db, "w_auto", "r_alice", "s1", "pending", "{\"ws\":\"w_auto\",\"id\":\"r_alice\",\"session\":\"s1\",\"vault\":\"plain\",\"owner\":\"alice@x\",\"at\":50000,\"status\":\"pending\"}")
+    Ok(())
+  }), "seed 241 rows")
+
+  let opened_box : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(8)
+  let reads = match opened_box { Ok(b) => b; Err(e) => panic(e) }
+  let stop = host_runtime::CancelToken::new()
+  let actor = VaultActor::{ reads: reads, path: path, stop: stop, held: Mutex::new(Map::new()), unsaved: Mutex::new(Map::new()), browser_changes: Mutex::new(Map::new()), handover: VaultHandover::new() }
+  let door = VaultDoor::{ actor: actor, data: dir, stop: stop, station: "st1" }
+  let alice = vp_member("w_auto", "sub_alice", "alice@x")
+
+  // 1. First production route_with GET /requests on unprepared ws returns r_alice AND auto-enqueues pending prep!
+  let (code1, body1) = door.route_with(
+    db,
+    alice,
+    "GET",
+    "/requests",
+    [],
+    "",
+    60000000L,
+    "w_auto",
+    fn() -> Bool { true },
+    fn(_ : String) -> Option[lock::LockState] { None },
+    prepare_pending_fn=Some(fn(ws : String, locked : Bool, _tok : host_runtime::CancelToken) -> Result[Unit, String] {
+      actor.prepare_pending(ws, locked)
+      Ok(())
+    }),
+  )
+  debug_assert(code1 == 200 && body1.contains("r_alice"), "first GET /requests returns r_alice")
+
+  // 2. Drain the enqueued message through the exact production VaultReader + write_indexes worker logic (zero manual backfill calls!).
+  let state = VaultReader::new()
+  let mut job_opt = reads.receive()
+  debug_assert(job_opt.is_some(), "GET /requests enqueued background pending preparation")
+  let mut next_key = match job_opt {
+    Some(job) => state.on_read(db, job, stop)
+    None => None
+  }
+  let mut batches = 0
+  while true {
+    match next_key {
+      None => break
+      Some(k) => {
+        batches = batches + 1
+        debug_assert(batches <= 32, "bounded batch convergence")
+        let retryable = match parse_pending_prep_key(k) {
+          Some((tws, locked)) => match builders_vault::backfill_pending_preparation(db, base_codec::json_str(tws), locked, true) {
+            Ok(_) => true
+            Err(Sql(e)) => sql_db::is_busy(e)
+            _ => false
+          }
+          None => false
+        }
+        next_key = state.on_prepare_done(db, PrepareDone::{ ws: k, retryable: retryable }, stop)
+      }
+    }
+  }
+  debug_assert(batches >= 2, "multi-batch background preparation ran automatically (" + batches.to_string() + " batches)")
+  debug_assert(pending_prep_ready_in_db(db, "w_auto", false), "pending index + audits automatically converged to ready")
+
+  // 3. Subsequent production GET /requests runs strictly on the indexed path (0 full-table scans, bounded vm_steps)!
+  let mut req_scans = 0
+  let mut total_steps = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, vm_steps : Int) -> Unit {
+    total_steps = total_steps + vm_steps
+    if sql.contains("FROM vault_requests WHERE") { req_scans = req_scans + 1 }
+  }))
+  let (code2, body2) = door.route_with(db, alice, "GET", "/requests", [], "", 60000000L, "w_auto", fn() -> Bool { true }, fn(_ : String) -> Option[lock::LockState] { None })
+  db.set_query_observer(None)
+  debug_assert(code2 == 200 && body2.contains("r_alice"), "second GET /requests returns r_alice")
+  debug_assert(req_scans == 0, "second GET /requests uses indexed lookup with 0 full-table scans")
+  debug_assert(total_steps < 2500, "second GET /requests vm_steps bounded: " + total_steps.to_string())
+  // And no new prep job is enqueued once ready!
+  debug_assert(reads.receive().is_none(), "ready GET /requests enqueues no further prep")
+
+  db.close()
+  p3_wal_cleanup(dir, path)
+}

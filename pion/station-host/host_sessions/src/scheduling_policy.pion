@@ -1,0 +1,163 @@
+import "base_codec"
+import "form"
+import "sched_core"
+import "sql_db"
+import "station_rules_bridge"
+
+// A workspace's scheduling policy (pion/sched `SchedulingPolicy` v1), kept in the store's `scheduling_policy` table by
+// the sessions actor and kept level between the workspace's full stations by `sched.policy` (scheduling_sync.pion).
+// What is kept is the policy as `sched_core::validate_policy_json` normalizes it, its SHA-256 and an epoch each write
+// raises by one. Two stations settle on the same one without a clock: the higher epoch, then the larger hash, so any
+// order of exchanges ends with every station keeping the same policy.
+
+// A kept policy: its epoch (0: none kept), the SHA-256 hex of `text`, and `text` (the normalized policy's JSON).
+struct SchedPolicy {
+  epoch : Int64
+  hash : String
+  text : String
+}
+
+fn SchedPolicy::none() -> SchedPolicy { SchedPolicy::{epoch:0L,hash:"",text:""} }
+
+fn SchedPolicy::same(self : SchedPolicy, other : SchedPolicy) -> Bool { self.epoch == other.epoch && self.hash == other.hash }
+
+// `<epoch>:<hash>`: which policy a station was shown to keep.
+fn SchedPolicy::mark(self : SchedPolicy) -> String { self.epoch.to_string() + ":" + self.hash }
+
+fn SchedPolicy::policy(self : SchedPolicy) -> base_codec::Json {
+  if self.text == "" { return base_codec::json_null() }
+  match base_codec::json_parse(self.text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+}
+
+// `{epoch, policyHash, policy}` (after `before`): what the API answers and `sched.policy` carries.
+fn SchedPolicy::fields(self : SchedPolicy, before : Array[(String,base_codec::Json)] = []) -> Array[(String,base_codec::Json)] {
+  let out : Array[(String,base_codec::Json)] = []
+  for kv in before { out.push(kv) }
+  out.push(("epoch",base_codec::json_int64(self.epoch)))
+  out.push(("policyHash",base_codec::json_str(self.hash)))
+  out.push(("policy",self.policy()))
+  out
+}
+
+// `{"epoch", "policyHash", "policy"}` as JSON text, the policy's own normalized text as it is kept (the bytes its hash
+// is of, never parsed and written again): the hub's `scheduling_policy` record.
+fn SchedPolicy::record(self : SchedPolicy) -> String {
+  "{\"epoch\":" + self.epoch.to_string() + ",\"policyHash\":" + base_codec::json_stringify(base_codec::json_str(self.hash)) + ",\"policy\":" + (if self.text == "" { "null" } else { self.text }) + "}"
+}
+
+// The kept policy where it is in force (`mode` "enforce"): what places a connect's chats and picks accounts. None
+// where none is kept or it is off or only shadowed: everything then goes as before.
+fn SchedPolicy::enforced(self : SchedPolicy) -> Option[base_codec::Json] {
+  if self.epoch < 1L { return None }
+  let policy = self.policy()
+  if field(policy,"mode") == "enforce" { Some(policy) } else { None }
+}
+
+// Which of two kept policies stands, as pion/sched says it (`policy_wire_is_newer`: the higher epoch, then the larger
+// hash, bytewise); the same one either way. Commutative and associative, with no clock: every station settles on one
+// whatever the order it hears them in.
+fn newer_scheduling_policy(local : SchedPolicy, remote : SchedPolicy) -> SchedPolicy {
+  if sched_core::policy_wire_is_newer(remote.epoch,remote.hash,local.epoch,local.hash) { remote } else { local }
+}
+
+// The most a normalized policy may be (pion/sched's bound: a record fits a peer request's head and a hub frame).
+let SCHED_POLICY_CANONICAL_MOST : Int = sched_core::policy_canonical_most
+
+// A policy as it is kept, by pion/sched alone (`canonical_policy_json`): Ok with its normalized JSON's canonical bytes
+// (every object's keys in order, so a policy that differs only in the order of its keys is the same one) and their
+// SHA-256, or sched_core's errors.
+fn canonical_policy(policy : base_codec::Json) -> Result[(String,String),base_codec::Json] {
+  match sched_core::canonical_policy_json(station_rules_bridge::base_to_form(policy)) {
+    Ok(kept) => Ok(kept)
+    Err(errors) => Err(station_rules_bridge::form_to_base(errors))
+  }
+}
+
+// The one policy every station takes when none is kept: everything as before (no pool, no rule of its own).
+fn default_policy() -> base_codec::Json {
+  base_codec::json_obj([("version",base_codec::json_int(1)),("mode",base_codec::json_str("enforce")),("pools",base_codec::json_arr([])),("rules",base_codec::json_arr([]))])
+}
+
+// The policies' table made where the store has none: a store the Node station made and handed over (which keeps no
+// scheduling policy, so its schema has no such table) or one from before the table. Done as the sessions actor
+// starts, before anything reads a policy: a read that fails is never taken for no policy, so without the table no
+// account could be picked at all.
+fn sched_policy_ensure(db : sql_db::Db) -> Result[Unit,String] {
+  match db.exec("CREATE TABLE IF NOT EXISTS scheduling_policy (ws TEXT PRIMARY KEY, epoch INTEGER NOT NULL, policy_hash TEXT NOT NULL, json TEXT NOT NULL)") {
+    Ok(_) => Ok(())
+    Err(e) => Err("cannot make the scheduling policies' table: " + e.message)
+  }
+}
+
+fn sched_policy_read(db : sql_db::Db, ws : String) -> Result[SchedPolicy,String] {
+  match db.first("SELECT epoch, policy_hash, json FROM scheduling_policy WHERE ws=?1",[base_codec::json_str(ws)]) {
+    Ok(Some(r)) => {
+      let epoch = match sql_db::row_val(r,"epoch") { Num(n,_) => n.to_int64(); _ => 0L }
+      Ok(SchedPolicy::{epoch:epoch,hash:text_column(r,"policy_hash"),text:text_column(r,"json")})
+    }
+    Ok(None) => Ok(SchedPolicy::none())
+    Err(e) => Err("cannot read the scheduling policy: " + e.message)
+  }
+}
+
+// What stood for each workspace when its policy was last read (`sched_policy_standing`).
+let SCHED_POLICY_STOOD : Mutex[Map[String,SchedPolicy]] = Mutex::new(Map::new())
+
+// The policy that stands for `ws`, for a judgment that must not be made without it: as read, or, where the store
+// cannot be read, as it was last read (a failed read never reads as no policy); with nothing read yet, the error.
+fn sched_policy_standing(db : sql_db::Db, ws : String) -> Result[SchedPolicy,String] {
+  match sched_policy_read(db,ws) {
+    Ok(p) => {
+      SCHED_POLICY_STOOD.with_lock(fn(m : Map[String,SchedPolicy]) -> Unit { m.set(ws,p) })
+      Ok(p)
+    }
+    Err(e) => {
+      let mut stood : Option[SchedPolicy] = None
+      SCHED_POLICY_STOOD.with_lock(fn(m : Map[String,SchedPolicy]) -> Unit { stood = m.get(ws) })
+      match stood { Some(p) => Ok(p); None => Err(e) }
+    }
+  }
+}
+
+// `p` was kept for `ws` (its transaction done): what stands is this one from now, for a judgment made while the
+// store cannot be read, and what a pick read of the one before is let go.
+fn sched_policy_kept(ws : String, p : SchedPolicy) -> Unit {
+  SCHED_POLICY_STOOD.with_lock(fn(m : Map[String,SchedPolicy]) -> Unit { m.set(ws,p) })
+  sched_route_forget(ws)
+}
+
+fn sched_policy_keep(db : sql_db::Db, ws : String, p : SchedPolicy) -> Result[Unit,sql_db::SqlError] {
+  let _ = db.run("INSERT INTO scheduling_policy (ws, epoch, policy_hash, json) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (ws) DO UPDATE SET epoch = excluded.epoch, policy_hash = excluded.policy_hash, json = excluded.json",
+    [base_codec::json_str(ws),base_codec::json_int64(p.epoch),base_codec::json_str(p.hash),base_codec::json_str(p.text)])?
+  Ok(())
+}
+
+// Another station's policy taken in where it stands over the one kept (one transaction): what stands now, and whether
+// it changed here.
+fn sched_policy_merge(db : sql_db::Db, ws : String, remote : SchedPolicy) -> Result[(SchedPolicy,Bool),String] {
+  let merged = db.tx_err(fn(t : sql_db::Db) -> Result[(SchedPolicy,Bool),String] {
+    let local = sched_policy_read(t,ws)?
+    let won = newer_scheduling_policy(local,remote)
+    if won.same(local) { return Ok((local,false)) }
+    match sched_policy_keep(t,ws,won) { Ok(_) => Ok((won,true)); Err(e) => Err("cannot save the scheduling policy: " + e.message) }
+  },fn(e : sql_db::SqlError) -> String { "cannot save the scheduling policy: " + e.message })
+  match merged { Ok((won,true)) => sched_policy_kept(ws,won); _ => () }
+  merged
+}
+
+// Members' streams told the workspace's policy changed (they read it again by GET /scheduling/policy).
+fn sched_policy_told(events : MemberEvents, ws : String, p : SchedPolicy) -> Unit {
+  let to = base_codec::json_obj([("workspace",base_codec::json_str(ws))])
+  let data = base_codec::json_obj([("workspace",base_codec::json_str(ws)),("epoch",base_codec::json_int64(p.epoch)),("policyHash",base_codec::json_str(p.hash))])
+  events.tell("schedulingPolicy",data,to,Some("schedulingPolicy\u{0}" + ws))
+}
+
+// A policy as `sched.policy` carries it (`{epoch, policyHash, policy}`; none of them: the asker keeps none or only
+// asks), read by pion/sched alone (`validate_policy_wire`): None for none, else one whose epoch is a whole number from
+// 1, whose policy sched_core takes and whose hash is that of its canonical bytes. Anything else is refused whole.
+fn sched_policy_of_wire(j : base_codec::Json) -> Result[Option[SchedPolicy],String] {
+  match sched_core::validate_policy_wire(station_rules_bridge::base_to_form(j))? {
+    Some(w) => Ok(Some(SchedPolicy::{epoch:w.epoch,hash:w.hash,text:w.text}))
+    None => Ok(None)
+  }
+}

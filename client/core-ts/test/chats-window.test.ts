@@ -269,3 +269,52 @@ test("what a list gives at a window of n is what it gave asked with `limit: n`",
     assert.deepEqual(valueOf(r, lists(mine)), firstOf(whole, n), `${mine ? "mine" : "all"} at ${n}`);
   }
 });
+
+test("two windows showing one list: a shorter window's smaller window keeps the taller one's rows until the list is let go of", async () => {
+  const t = await opened();
+  // (window A: a tall screen; window B, of the same app and link, a short one, told after it)
+  t.window(ALL, 60);
+  t.store.subscribe(1, 1, ALL, true);
+  t.window(ALL, 20);
+  t.store.subscribe(1, 2, ALL, true);
+  await t.host.time.pass(200);
+  assert.equal(rowsOf(valueOf(t, ALL)).length, 60);
+  t.store.unsubscribe(1, 1);
+  t.store.unsubscribe(1, 2);
+  await t.host.time.pass(EVICT_AFTER_MS + 1000);
+  t.window(ALL, 20);
+  t.store.subscribe(1, 3, ALL, true);
+  await t.host.time.pass(200);
+  assert.equal(rowsOf(valueOf(t, ALL)).length, 20, "let go of: told anew");
+});
+
+test("chat.window told again by a shorter window keeps the taller one's rows until the chat is let go of", () => {
+  const t = setup();
+  t.views.setChatWindow("ws/st", 7, null, 40);
+  t.views.setChatWindow("ws/st", 7, null, 12);
+  assert.equal(t.views.chatFirstRows("ws/st", 7), 40);
+  t.views.setChatWindow("ws/st", 7, null, 55);
+  assert.equal(t.views.chatFirstRows("ws/st", 7), 55);
+  t.views.stop(parseTopic({ topic: "chat", station: "ws/st", thread: 7 })!);
+  assert.equal(t.views.chatFirstRows("ws/st", 7), null);
+  t.views.setChatWindow("ws/st", 7, null, 12);
+  assert.equal(t.views.chatFirstRows("ws/st", 7), 12, "let go of: told anew");
+});
+
+test("chat.window of a chat a compact topic and a whole one both show is let go of only once neither is held", async () => {
+  const t = setup();
+  const whole = parseTopic({ topic: "chat", station: "ws/st", thread: 7 })!;
+  const compact = parseTopic({ topic: "chat", station: "ws/st", thread: 7, compact: true })!;
+  t.views.setChatWindow("ws/st", 7, null, 40);
+  t.store.subscribe(1, 1, whole, true);
+  t.store.subscribe(1, 2, compact, true);
+  await t.host.time.pass(200);
+  t.store.unsubscribe(1, 2);
+  await t.host.time.pass(EVICT_AFTER_MS + 1000);
+  assert.equal(t.store.value(compact), undefined, "the compact one evicted");
+  t.views.setChatWindow("ws/st", 7, null, 12);
+  assert.equal(t.views.chatFirstRows("ws/st", 7), 40, "the whole one still holds its window");
+  t.store.unsubscribe(1, 1);
+  await t.host.time.pass(EVICT_AFTER_MS + 1000);
+  assert.equal(t.views.chatFirstRows("ws/st", 7), null, "neither held: let go of");
+});
